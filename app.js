@@ -1126,7 +1126,7 @@ async function vistaAdmin() {
         <label class="campo"><span class="lbl">Rol</span><div class="ctrl"><select id="uRol">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === 'tecnico' ? 'selected' : ''}>${v}</option>`).join('')}</select></div></label>
         <div class="campo"><button class="btn primario" type="submit">Autorizar</button></div>
       </form>
-      <p class="nota"><b>Administrador:</b> ve y edita todo, gestiona usuarios. <b>Técnico:</b> crea sus levantamientos y los edita; ve los de otros en solo lectura. <b>Solo lectura:</b> ve todo, no crea; puede editar solo donde lo agreguen como colaborador.</p>
+      <p class="nota"><b>Administrador:</b> ve y edita todo, gestiona usuarios. <b>Técnico:</b> crea sus levantamientos y los edita; ve los de otros en solo lectura. <b>Solo lectura:</b> ve todo, no crea; puede editar solo donde lo agreguen como colaborador.<br>Solo entran los correos de esta lista con "Puede entrar". Cualquier otro correo, aunque sea @${esc(CONFIG.DOMINIO)}, no puede ingresar.</p>
     </div>
     <div id="listaUsr"><p class="vacio">Cargando…</p></div>`;
   const pintar = (r) => {
@@ -1135,7 +1135,7 @@ async function vistaAdmin() {
     $('#listaUsr').innerHTML = `<h3 class="seccion">Usuarios <span>${lista.length}</span></h3>` + lista.map((u) => {
       const sa = u.email === r.superAdmin;
       return `<div class="panel usr ${u.activo === 'PENDIENTE' ? 'pendiente' : ''} ${u.activo === 'NO' ? 'inactivo' : ''}" data-email="${esc(u.email)}">
-        <div class="t1">${esc(u.nombre)} ${u.activo === 'PENDIENTE' ? '<span class="rol r-pend">Solicita acceso</span>' : ''}${sa ? '<span class="rol r-admin">Admin principal</span>' : ''}</div>
+        <div class="t1">${esc(u.nombre)} ${u.activo === 'PENDIENTE' ? '<span class="rol r-pend">Pendiente</span>' : ''}${sa ? '<span class="rol r-admin">Admin principal</span>' : ''}</div>
         <div class="t2">${esc(u.email)}</div>
         <div class="fila-add">
           <div class="ctrl"><select data-f="rol" ${sa ? 'disabled' : ''}>${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === u.rol ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -1144,8 +1144,43 @@ async function vistaAdmin() {
             <option value="NO" ${u.activo === 'NO' ? 'selected' : ''}>⛔ Bloqueado</option>
             ${u.activo === 'PENDIENTE' ? '<option value="PENDIENTE" selected>⏳ Pendiente</option>' : ''}
           </select></div>
+        </div>
+        <div class="fila-add">
+          <button class="btn" data-editar="${esc(u.email)}">✏️ Editar nombre / correo</button>
+          ${sa || u.email === S.usuario.email ? '' : `<button class="btn peligro" data-borrar="${esc(u.email)}">🗑 Eliminar</button>`}
+        </div>
+        <div class="editar-usr" hidden>
+          <label class="campo"><span class="lbl">Nombre</span><div class="ctrl"><input data-e="nombre" value="${esc(u.nombre)}"></div></label>
+          <label class="campo"><span class="lbl">Correo</span><div class="ctrl"><input data-e="email" type="email" value="${esc(u.email)}" ${sa ? 'disabled' : ''}></div>
+            ${sa ? '' : '<small>Si corriges el correo, se actualiza también en los levantamientos donde es responsable o colaborador.</small>'}</label>
+          <div class="fila-add"><button class="btn primario" data-guardar>Guardar</button><button class="btn" data-cancelar>Cancelar</button></div>
         </div></div>`;
     }).join('');
+    $$('[data-editar]').forEach((b) => {
+      const row = b.closest('.usr');
+      const caja = $('.editar-usr', row);
+      b.onclick = () => { caja.hidden = !caja.hidden; if (!caja.hidden) $('[data-e="nombre"]', caja).focus(); };
+      $('[data-cancelar]', caja).onclick = () => { caja.hidden = true; };
+      $('[data-guardar]', caja).onclick = async () => {
+        const nombre = $('[data-e="nombre"]', caja).value.trim();
+        const email = $('[data-e="email"]', caja).value.trim().toLowerCase();
+        if (!nombre) return toast('Escribe el nombre');
+        if (!email.endsWith('@' + CONFIG.DOMINIO)) return toast('El correo debe ser @' + CONFIG.DOMINIO);
+        if (email !== row.dataset.email && !confirm(`¿Cambiar el correo de ${row.dataset.email} a ${email}?`)) return;
+        try {
+          pintar(await api('guardarUsuario', { usuario: { emailAnterior: row.dataset.email, email, nombre } }));
+          toast('Usuario actualizado ✓');
+          sincronizar({ silencioso: true });
+        } catch (e) { toast(e.message, 4000); }
+      };
+    });
+    $$('[data-borrar]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm(`¿Eliminar a ${b.dataset.borrar}?\n\nYa no podrá entrar a la app y se cerrarán sus sesiones. Sus levantamientos se mantienen (puedes asignarles otro responsable).`)) return;
+        try { pintar(await api('eliminarUsuario', { email: b.dataset.borrar })); toast('Usuario eliminado ✓'); }
+        catch (e) { toast(e.message, 4000); }
+      };
+    });
     $$('.usr').forEach((row) => {
       $$('select', row).forEach((sel) => {
         sel.onchange = async () => {
