@@ -153,3 +153,14 @@ main { max-width: 760px; margin: 0 auto; padding: 12px; }
 .usr .t2 { white-space: normal; }
 .grid-fotos .vacio { grid-column: 1 / -1; }
 .editar-usr { border-top: 1px solid var(--borde); margin-top: 10px; padding-top: 6px; }
+
+.medios-tit { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.medios-acc { display: flex; gap: 6px; flex-wrap: wrap; }
+.medios-acc .btn.chico, .barra-sel .btn.chico { margin-top: 0; }
+.barra-sel { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: #fff7e6; border: 1px solid #fcd34d; border-radius: 10px; padding: 8px; margin-bottom: 10px; position: sticky; top: 64px; z-index: 4; }
+.barra-sel b { margin-right: auto; font-size: 14px; }
+.foto .bajar1 { position: absolute; top: 4px; left: 4px; width: 32px; height: 32px; border: 0; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; font-size: 15px; display: grid; place-items: center; cursor: pointer; }
+.foto .chk { position: absolute; top: 6px; left: 6px; width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; background: rgba(0,0,0,.35); color: transparent; display: grid; place-items: center; font-weight: 900; }
+.foto.sel { outline: 4px solid var(--acento); outline-offset: -4px; }
+.foto.sel .chk { background: var(--acento); color: #111; }
+.opcion.n1 { margin-left: 10px; width: calc(100% - 10px); } .opcion.n2 { margin-left: 22px; width: calc(100% - 22px); font-size: 15px; } .opcion.n3 { margin-left: 34px; width: calc(100% - 34px); font-size: 15px; }

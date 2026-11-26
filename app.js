@@ -391,12 +391,100 @@ async function traerVideo(f, alAvanzar = () => {}) {
   return blob;
 }
 
+const limpiarArchivo = (s) => String(s || '').replace(/[\\/:*?"<>|#]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Archivo';
+
+async function blobDeMedio(f, alAvanzar) {
+  if (esVideo(f)) return traerVideo(f, alAvanzar);
+  const data = await traerFoto(f);
+  return data ? (await fetch(data)).blob() : null;
+}
+
+function descargarBlob(blob, nombre) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = nombre;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// Descarga 1 archivo directo, o varios juntos en un ZIP
+async function descargarMedios(lista, base) {
+  const ext = (f) => (esVideo(f) ? ({ 'video/quicktime': '.mov', 'video/webm': '.webm', 'video/3gpp': '.3gp' }[String(f.mime).toLowerCase()] || '.mp4') : '.jpg');
+  const cont = {};
+  const nombre = (f) => { const b = limpiarArchivo(`${base}_${f.etiqueta || 'Archivo'}`); cont[b] = (cont[b] || 0) + 1; return `${b}_${String(cont[b]).padStart(2, '0')}${ext(f)}`; };
+  try {
+    if (lista.length === 1) {
+      toast('Preparando descarga…', 15000);
+      const blob = await blobDeMedio(lista[0], (n, t) => toast(`Descargando ${Math.round((n / t) * 100)}%…`, 15000));
+      if (!blob) return toast('No disponible: necesitas señal para traerlo de Drive', 4000);
+      descargarBlob(blob, nombre(lista[0]));
+      toast('Descarga lista ✓');
+      return;
+    }
+    const zip = new JSZip();
+    let faltan = 0, i = 0;
+    for (const f of lista) {
+      toast(`Preparando ${++i}/${lista.length}…`, 30000);
+      const blob = await blobDeMedio(f);
+      if (blob) zip.file(nombre(f), blob); else faltan++;
+    }
+    const z = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+    descargarBlob(z, limpiarArchivo(base) + '.zip');
+    toast(`ZIP listo ✓${faltan ? ` (${faltan} sin señal, no incluidos)` : ''}`, 4000);
+  } catch (e) { toast('No se pudo descargar: ' + e.message, 5000); }
+}
+
+function modalOpciones(titulo, opciones, alElegir) {
+  const fondo = document.createElement('div');
+  fondo.className = 'modal';
+  fondo.innerHTML = `<div class="hoja"><h3>${esc(titulo)}</h3>
+    ${opciones.map((o, i) => `<button class="opcion ${o.clase || ''}" data-i="${i}">${o.html}</button>`).join('')}
+    <button class="btn" data-cerrar>Cancelar</button></div>`;
+  document.body.appendChild(fondo);
+  fondo.onclick = (ev) => {
+    const b = ev.target.closest('[data-i]');
+    if (b) { fondo.remove(); alElegir(opciones[Number(b.dataset.i)].v); }
+    else if (ev.target === fondo || ev.target.hasAttribute('data-cerrar')) fondo.remove();
+  };
+}
+
+// Lugares del mismo levantamiento a donde se pueden mover fotos/videos
+async function destinosMover(nivel, padreId) {
+  const sid = await sitioIdDe(ENT_NIVEL[nivel], await DB.get(ENT_NIVEL[nivel], padreId));
+  const sitio = await DB.get('sitios', sid);
+  const porNombre = (a, b) => String(a.nombre).localeCompare(String(b.nombre));
+  const out = [];
+  const add = (nv, id, html, clase) => { if (!(nv === nivel && id === padreId)) out.push({ v: `${nv}|${id}`, html, clase }); };
+  add('sitio', sid, `📍 General del sitio: ${esc(sitio?.nombre || '')}`, 'n0');
+  const sistemas = (await DB.all('sistemas')).filter(vivo).sort(porNombre);
+  const equipos = (await DB.all('equipos')).filter(vivo).sort((a, b) => a.orden - b.orden);
+  for (const a of (await hijos('areas', 'sitioId', sid)).sort(porNombre)) {
+    add('area', a.id, `▸ Área: ${esc(a.nombre)}`, 'n1');
+    for (const si of sistemas.filter((x) => x.areaId === a.id)) {
+      add('sistema', si.id, `▸ Sistema: ${esc(si.nombre)}`, 'n2');
+      for (const e of equipos.filter((x) => x.sistemaId === si.id)) add('equipo', e.id, `${chipTipo(e.tipo)} ${esc(e.tag)}`, 'n3');
+    }
+  }
+  return out;
+}
+
 function panelMedios(nivel, titulo = 'Fotos y videos') {
   const grupo = nivel === 'equipo' ? 'equipo' : 'lugar';
   const lista = grupo === 'equipo' ? ETIQUETAS_EQUIPO : ETIQUETAS_LUGAR;
   if (!lista.includes(S.etiqueta[grupo])) S.etiqueta[grupo] = lista[0];
   return `<section class="panel fotos-panel">
-    <div class="fila-tit"><h3>${esc(titulo)} <span id="nFotos">0</span></h3></div>
+    <div class="fila-tit medios-tit"><h3>${esc(titulo)} <span id="nFotos">0</span></h3>
+      <div class="medios-acc"><button type="button" class="btn chico" id="btnSel">☑ Seleccionar</button>
+        <button type="button" class="btn chico" id="btnBajarTodo">⬇ Descargar todas</button></div></div>
+    <div id="barraSel" class="barra-sel" hidden>
+      <b id="nSel">0 seleccionadas</b>
+      <button type="button" class="btn chico" id="selTodas">Marcar todas</button>
+      <button type="button" class="btn chico" id="selBajar">⬇ Descargar</button>
+      <button type="button" class="btn chico solo-edicion" id="selEtq">🏷 Cambiar etiqueta</button>
+      <button type="button" class="btn chico solo-edicion" id="selMover">↪ Mover a…</button>
+      <button type="button" class="btn chico peligro solo-edicion" id="selBorrar">🗑 Eliminar</button>
+      <button type="button" class="btn chico" id="selSalir">Listo</button>
+    </div>
     <div class="solo-edicion">
       <div class="etiquetas">${lista.map((x) => `<button type="button" class="etq-btn ${x === S.etiqueta[grupo] ? 'activa' : ''}" data-etq="${esc(x)}">${esc(x)}</button>`).join('')}</div>
       <div class="botones-foto">
@@ -411,6 +499,79 @@ function panelMedios(nivel, titulo = 'Fotos y videos') {
 
 function activarMedios(nivel, padreId) {
   const grupo = nivel === 'equipo' ? 'equipo' : 'lugar';
+  S.modoSel = false; S.sel = new Set();
+  const cont = $('#gridFotos');
+  const repintar = () => pintarMedios(nivel, padreId);
+  const elegidas = async () => (await medios(nivel, padreId)).filter((f) => S.sel.has(f.id));
+  const modo = (on) => {
+    S.modoSel = on; S.sel = new Set();
+    $('#barraSel').hidden = !on; $('#btnSel').hidden = on; $('#btnBajarTodo').hidden = on;
+    repintar();
+  };
+  const nombreBase = async () => { const p = await DB.get(ENT_NIVEL[nivel], padreId); return limpiarArchivo((p && (p.tag || p.nombre)) || 'Fotos'); };
+  const conSel = async (fn) => { const l = await elegidas(); if (!l.length) return toast('Marca al menos un archivo'); await fn(l); };
+
+  cont.onclick = async (ev) => {
+    const baj = ev.target.closest('[data-bajar]');
+    const tile = ev.target.closest('.foto');
+    if (baj) {
+      ev.preventDefault(); ev.stopPropagation();
+      const f = await DB.get('fotos', baj.dataset.bajar);
+      await descargarMedios([f], await nombreBase());
+      return;
+    }
+    if (tile && S.modoSel) {
+      ev.preventDefault();
+      const id = tile.dataset.id;
+      if (S.sel.has(id)) S.sel.delete(id); else S.sel.add(id);
+      tile.classList.toggle('sel', S.sel.has(id));
+      $('#nSel').textContent = `${S.sel.size} seleccionada${S.sel.size === 1 ? '' : 's'}`;
+    }
+  };
+  $('#btnSel').onclick = () => modo(true);
+  $('#selSalir').onclick = () => modo(false);
+  $('#btnBajarTodo').onclick = async () => {
+    const l = await medios(nivel, padreId);
+    if (!l.length) return toast('No hay archivos');
+    await descargarMedios(l, await nombreBase());
+  };
+  $('#selTodas').onclick = async () => {
+    const l = await medios(nivel, padreId);
+    S.sel = S.sel.size === l.length ? new Set() : new Set(l.map((f) => f.id));
+    repintar();
+  };
+  $('#selBajar').onclick = () => conSel(async (l) => descargarMedios(l, await nombreBase()));
+  const bEtq = $('#selEtq');
+  if (bEtq) bEtq.onclick = () => conSel(async (l) => {
+    const lista = grupo === 'equipo' ? ETIQUETAS_EQUIPO : ETIQUETAS_LUGAR;
+    modalOpciones(`Etiqueta para ${l.length} archivo(s)`, lista.map((x) => ({ v: x, html: esc(x) })), async (v) => {
+      for (const f of l) { const a = await DB.get('fotos', f.id); a.etiqueta = v; await guardar('fotos', a); }
+      toast('Etiqueta cambiada ✓'); modo(false);
+    });
+  });
+  const bMov = $('#selMover');
+  if (bMov) bMov.onclick = () => conSel(async (l) => {
+    const destinos = await destinosMover(nivel, padreId);
+    modalOpciones(`Mover ${l.length} archivo(s) a…`, destinos, async (v) => {
+      const [nv, pid] = v.split('|');
+      for (const f of l) {
+        const a = await DB.get('fotos', f.id);
+        a.nivel = nv; a.padreId = pid; a.equipoId = nv === 'equipo' ? pid : '';
+        await guardar('fotos', a);
+      }
+      toast(`${l.length} archivo(s) movidos ✓`); modo(false);
+    });
+  });
+  const bBor = $('#selBorrar');
+  if (bBor) bBor.onclick = () => conSel(async (l) => {
+    if (!confirm(`¿Eliminar ${l.length} archivo(s)? Se eliminan para todos los usuarios.`)) return;
+    for (const f of l) {
+      const a = await DB.get('fotos', f.id);
+      if (a._pending) await DB.del('fotos', f.id); else { a.eliminado = true; await guardar('fotos', a); }
+      await DB.del('blobs', f.id);
+    }
+    actualizarBadge(); toast('Eliminados ✓'); modo(false);
+  });
   $$('.etq-btn').forEach((b) => {
     b.onclick = () => { S.etiqueta[grupo] = b.dataset.etq; $$('.etq-btn').forEach((x) => x.classList.toggle('activa', x === b)); };
   });
@@ -426,6 +587,7 @@ async function pintarMedios(nivel, padreId) {
   if (!cont) return;
   const lista = await medios(nivel, padreId);
   $('#nFotos').textContent = lista.length;
+  if (S.modoSel && $('#nSel')) $('#nSel').textContent = `${S.sel.size} seleccionada${S.sel.size === 1 ? '' : 's'}`;
   if (!lista.length) {
     cont.innerHTML = `<p class="vacio">${nivel === 'equipo' ? 'Sin fotos. Empieza por la placa.' : 'Sin fotos ni videos todavía.'}</p>`;
     return;
@@ -442,7 +604,8 @@ async function pintarMedios(nivel, padreId) {
       dentro = b && b.data ? `<img src="${b.data}" alt="">`
         : `<div class="sin-local" data-remota="${f.id}">${f.driveId ? (navigator.onLine ? 'Cargando…' : 'Sin señal') : 'Subiendo…'}</div>`;
     }
-    html.push(`<a class="foto" href="#/foto/${f.id}">${dentro}
+    html.push(`<a class="foto ${S.modoSel ? 'modo-sel' : ''} ${S.sel && S.sel.has(f.id) ? 'sel' : ''}" href="#/foto/${f.id}" data-id="${f.id}">${dentro}
+      ${S.modoSel ? '<span class="chk">✓</span>' : `<button type="button" class="bajar1" data-bajar="${f.id}" aria-label="Descargar">⬇</button>`}
       <span class="etq">${esVideo(f) ? '🎥 ' : ''}${esc(f.etiqueta)}</span>
       ${f._pending ? '<span class="pend" title="Pendiente de subir"></span>' : ''}</a>`);
   }
@@ -1024,6 +1187,7 @@ async function vistaFoto(id) {
       <div class="nota">${f._pending ? 'Pendiente de subir a Drive' : (f.driveId ? 'Guardado en Drive' : '')} · ${esc(f.creadoPor || '')} · ${fecha(f.creadoEn)}${f.tamano ? ' · ' + mb(f.tamano) : ''}</div>
       <div class="acciones">
         <a class="btn primario" href="${volver}">Listo</a>
+        <button class="btn" id="btnBajar1">⬇ Descargar</button>
         <button class="btn peligro solo-edicion" id="btnBorrarFoto">Eliminar</button>
       </div>
     </div>`;
@@ -1043,6 +1207,7 @@ async function vistaFoto(id) {
       else { bajar.disabled = false; bajar.textContent = 'Sin señal. Reintentar'; }
     } catch (e) { bajar.disabled = false; bajar.textContent = 'Reintentar'; toast(e.message, 5000); }
   };
+  $('#btnBajar1').onclick = async () => descargarMedios([await DB.get('fotos', id)], limpiarArchivo((p && (p.tag || p.nombre)) || 'Archivo'));
   if (!ed) { bloquear($('#panelFoto')); return; }
   const guardarF = async () => {
     const a = await DB.get('fotos', id);
