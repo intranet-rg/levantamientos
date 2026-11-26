@@ -37,7 +37,10 @@
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="config.js"></script>
   <script src="db.js"></script>
+  <script src="jspdf.umd.min.js" defer></script>
+  <script src="jszip.min.js" defer></script>
   <script src="app.js"></script>
+  <script src="reporte.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));

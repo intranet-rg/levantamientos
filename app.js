@@ -1,7 +1,7 @@
 'use strict';
 /* =========================================================
-   LEVANTAMIENTOS EN TERRENO — App (funciona sin conexión)
-   Sitio → Área → Sistema → Equipo (+ fotos)
+   LEVANTAMIENTOS EN TERRENO — App v2 (funciona sin conexión)
+   Sitio → Área → Sistema → Equipo (+ fotos y videos en cada nivel)
    ========================================================= */
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -21,13 +21,19 @@ const TIPOS = {
   tablero: { nombre: 'Tablero eléctrico', pref: 'TAB', color: '#475569' },
   otro: { nombre: 'Otro equipo', pref: 'EQ', color: '#64748b' },
 };
-const infoTipo = (t) => TIPOS[t] || { nombre: t.charAt(0).toUpperCase() + t.slice(1), pref: t.slice(0, 3).toUpperCase(), color: '#64748b' };
+const infoTipo = (t) => TIPOS[t] || { nombre: String(t || '?').charAt(0).toUpperCase() + String(t || '').slice(1), pref: String(t || 'EQ').slice(0, 3).toUpperCase(), color: '#64748b' };
 const ESTADOS = ['Operativo', 'Operativo con observaciones', 'Con falla', 'Fuera de servicio'];
 const COLOR_ESTADO = { 'Operativo': '#16a34a', 'Operativo con observaciones': '#ca8a04', 'Con falla': '#dc2626', 'Fuera de servicio': '#6b7280' };
-const ETIQUETAS_FOTO = ['Placa', 'General', 'Montaje', 'Eje / Medida', 'Entorno', 'Falla', 'Otro'];
+const ETIQUETAS_EQUIPO = ['Placa', 'General', 'Montaje', 'Eje / Medida', 'Entorno', 'Falla', 'Otro'];
+const ETIQUETAS_LUGAR = ['General', 'Acceso', 'Entorno', 'Instalación', 'Seguridad', 'Falla', 'Otro'];
 const ENTIDADES = ['sitios', 'areas', 'sistemas', 'equipos', 'fotos'];
+const ENT_NIVEL = { sitio: 'sitios', area: 'areas', sistema: 'sistemas', equipo: 'equipos' };
+const ROLES = { admin: 'Administrador', tecnico: 'Técnico (crea levantamientos)', lector: 'Solo lectura' };
+const MAX_VIDEO_MB = 300;
+const CHUNK = 2 * 1024 * 1024; // 2 MB por parte (múltiplo de 256 KB, requisito de Drive)
 
-const S = { usuario: null, apiUrl: '', plantillas: [], ultimaSync: 0, sincronizando: false, etiquetaFoto: 'Placa' };
+const S = { usuario: null, apiUrl: '', plantillas: [], usuarios: [], ultimaSync: 0, sincronizando: false,
+  etiqueta: { equipo: 'Placa', lugar: 'General' } };
 
 /* ===================== Utilidades ===================== */
 
@@ -46,9 +52,16 @@ function debounce(fn, ms) {
 
 function fecha(iso) {
   if (!iso) return '—';
-  const d = new Date(typeof iso === 'number' ? iso : iso);
+  const d = new Date(iso);
   return d.toLocaleDateString('es-CL', { day: '2-digit', month: 'short' }) + ' ' + d.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' });
 }
+const fechaLarga = (iso) => (iso ? new Date(iso).toLocaleDateString('es-CL', { day: '2-digit', month: 'long', year: 'numeric' }) : '—');
+const mb = (n) => (Number(n || 0) / 1048576).toFixed(n > 10485760 ? 0 : 1) + ' MB';
+
+// URLs temporales de videos (se liberan al cambiar de pantalla)
+const URLS = [];
+function objURL(blob) { const u = URL.createObjectURL(blob); URLS.push(u); return u; }
+function liberarURLs() { while (URLS.length) URL.revokeObjectURL(URLS.pop()); }
 
 async function guardar(ent, rec) {
   const ahora = ahoraISO();
@@ -78,6 +91,52 @@ function avance(tipo, datos) {
   return { ok, total: req.length };
 }
 
+/* ===================== Permisos ===================== */
+// Cada Sitio es un levantamiento: lo edita su responsable, sus colaboradores o un administrador.
+// Los demás usuarios autorizados lo ven en modo solo lectura.
+
+const esAdmin = () => S.usuario?.rol === 'admin';
+const puedeCrearSitio = () => S.usuario && S.usuario.rol !== 'lector';
+const listaCorreos = (s) => [...new Set(String(s || '').split(/[,;\s]+/).map((x) => x.trim().toLowerCase()).filter((x) => x.includes('@')))];
+function esDuenoSitio(s) {
+  if (!s || !S.usuario) return false;
+  return s.dueno ? String(s.dueno).toLowerCase() === S.usuario.email : s.creadoPor === S.usuario.nombre;
+}
+function puedeEditarSitio(s) {
+  if (!s || !S.usuario) return false;
+  return esAdmin() || esDuenoSitio(s) || listaCorreos(s.colaboradores).includes(S.usuario.email);
+}
+const gestionaSitio = (s) => esAdmin() || esDuenoSitio(s);
+
+async function sitioIdDe(ent, rec) {
+  if (!rec) return null;
+  if (ent === 'sitios') return rec.id;
+  if (ent === 'areas') return rec.sitioId;
+  if (ent === 'sistemas') return (await DB.get('areas', rec.areaId))?.sitioId;
+  if (ent === 'equipos') return sitioIdDe('sistemas', await DB.get('sistemas', rec.sistemaId));
+  if (ent === 'fotos') { const e = ENT_NIVEL[nivelDe(rec)]; return sitioIdDe(e, await DB.get(e, padreDe(rec))); }
+  return null;
+}
+async function puedeEditarEnt(ent, rec) {
+  if (esAdmin()) return true;
+  return puedeEditarSitio(await DB.get('sitios', await sitioIdDe(ent, rec)));
+}
+function nombreDe(email) {
+  if (!email) return '—';
+  const u = S.usuarios.find((x) => x.email === String(email).toLowerCase());
+  return u ? u.nombre : String(email).split('@')[0];
+}
+function etiquetaRol(s) {
+  if (esDuenoSitio(s)) return '<span class="rol r-dueno">Responsable</span>';
+  if (listaCorreos(s.colaboradores).includes(S.usuario.email)) return '<span class="rol r-colab">Colaborador</span>';
+  if (esAdmin()) return '<span class="rol r-admin">Admin</span>';
+  return '<span class="rol r-lect">Solo lectura</span>';
+}
+function bloquear(contenedor) {
+  $$('input, select, textarea', contenedor).forEach((el) => { if (!el.closest('.siempre-activo')) el.disabled = true; });
+  $$('.solo-edicion', contenedor).forEach((el) => el.remove());
+}
+
 /* ===================== Comunicación con el servidor ===================== */
 
 async function api(accion, datos = {}, timeout = 60000) {
@@ -98,6 +157,9 @@ async function api(accion, datos = {}, timeout = 60000) {
       throw new Error(msg);
     }
     return j;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('El servidor tardó demasiado en responder');
+    throw e;
   } finally {
     clearTimeout(t);
   }
@@ -120,6 +182,21 @@ async function actualizarBadge() {
   b.hidden = n === 0;
 }
 
+function aBase64(blob) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result).replace(/^data:.*?;base64,/, ''));
+    fr.onerror = () => rej(fr.error);
+    fr.readAsDataURL(blob);
+  });
+}
+function deBase64(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 async function sincronizar({ silencioso = false, completa = false } = {}) {
   if (S.sincronizando || !S.usuario) return;
   if (S.sesionVencida && silencioso) return;
@@ -138,7 +215,7 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
       }
     }
     const desde = completa ? 0 : S.ultimaSync;
-    const res = await api('sync', { cambios, desde });
+    const res = await api('sync', { cambios, desde }, 90000);
 
     // 2) Marcar enviados como sincronizados (si no se editaron mientras tanto)
     for (const [e, id, act] of enviados) {
@@ -154,32 +231,51 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
         await DB.put(e, { ...rec, _dirty: false, _pending: false });
       }
     }
+
+    // 4) Cambios rechazados por el servidor (sin permiso o alguien editó después): queda la versión del servidor
+    let sinPermiso = 0;
+    for (const x of res.rechazados || []) {
+      if (x.motivo === 'permiso') sinPermiso++;
+      if (x.rec) await DB.put(x.ent, { ...x.rec, _dirty: false, _pending: false });
+      else { await DB.del(x.ent, x.id); if (x.ent === 'fotos') await DB.del('blobs', x.id); }
+    }
+
+    if (res.yo) { Object.assign(S.usuario, res.yo); await DB.setMeta('usuario', S.usuario); }
+    if (res.usuarios) { S.usuarios = res.usuarios; await DB.setMeta('usuarios', S.usuarios); }
     S.plantillas = res.plantillas || S.plantillas;
     await DB.setMeta('plantillas', S.plantillas);
     S.ultimaSync = res.ahora;
     await DB.setMeta('ultimaSync', S.ultimaSync);
 
-    // 4) Subir fotos pendientes
-    const pendientes = (await DB.all('fotos')).filter((f) => f._pending && !f.eliminado);
-    let subidas = 0;
+    // 5) Subir fotos y videos pendientes (primero fotos, después videos)
+    const pendientes = (await DB.all('fotos')).filter((f) => f._pending && !f.eliminado)
+      .sort((a, b) => (a.tipo === 'video') - (b.tipo === 'video'));
+    let subidas = 0, fallidas = 0, ultimoError = '';
     for (const f of pendientes) {
       const blob = await DB.get('blobs', f.id);
       if (!blob) continue;
-      const r = await api('foto', { foto: sinDirty(f), base64: blob.data }, 120000);
-      const actual = await DB.get('fotos', f.id);
-      await DB.put('fotos', { ...actual, driveId: r.foto.driveId, url: r.foto.url, archivo: r.foto.archivo, _pending: false,
-        _dirty: actual.actualizadoEn !== f.actualizadoEn });
-      subidas++;
+      try {
+        const srv = f.tipo === 'video' ? await subirVideo(f, blob) : (await api('foto', { foto: sinDirty(f), base64: blob.data }, 120000)).foto;
+        const actual = await DB.get('fotos', f.id);
+        if (!actual) continue;
+        await DB.put('fotos', { ...actual, driveId: srv.driveId, url: srv.url, archivo: srv.archivo, _pending: false,
+          _dirty: actual.actualizadoEn !== f.actualizadoEn });
+        subidas++;
+      } catch (err) {
+        fallidas++; ultimoError = err.message;
+        if (/conexi|fetch|tardó/i.test(err.message)) break;
+      }
     }
 
-    if (res.rechazados && res.rechazados.length && !completa) {
-      S.sincronizando = false;
-      await sincronizar({ silencioso: true, completa: true });
-      return;
+    if (!silencioso || sinPermiso || fallidas) {
+      let msg = 'Sincronizado ✓' + (subidas ? ` · ${subidas} archivo(s) subidos` : '');
+      if (sinPermiso) msg += ` · ${sinPermiso} cambio(s) no guardados: ese levantamiento es de otra persona`;
+      if (fallidas) msg += ` · ${fallidas} archivo(s) pendientes (${ultimoError})`;
+      toast(msg, sinPermiso || fallidas ? 6000 : 2500);
     }
-    if (!silencioso) toast('Sincronizado ✓' + (subidas ? ` · ${subidas} foto(s) subidas` : ''));
     const ruta = location.hash.split('/')[1] || '';
-    if (!['equipo', 'form', 'nuevo', 'foto'].includes(ruta)) render();
+    if (!['equipo', 'form', 'nuevo', 'foto', 'reporte', 'admin'].includes(ruta)) render();
+    return true;
   } catch (err) {
     if (!silencioso) toast('No se pudo sincronizar: ' + err.message, 4000);
   } finally {
@@ -189,9 +285,19 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
   }
 }
 
-/* ===================== Fotos ===================== */
+/* ===================== Fotos y videos ===================== */
 
-function comprimir(file, max = 1600, calidad = 0.75) {
+const nivelDe = (f) => f.nivel || 'equipo';
+const padreDe = (f) => f.padreId || f.equipoId;
+const esVideo = (f) => f.tipo === 'video';
+const rutaNivel = (nivel, id) => `#/${nivel}/${id}`;
+
+async function medios(nivel, padreId) {
+  return (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === nivel && padreDe(f) === padreId)
+    .sort((a, b) => String(a.creadoEn).localeCompare(String(b.creadoEn)));
+}
+
+function comprimir(file, max = 1920, calidad = 0.8) {
   return new Promise((res, rej) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -209,23 +315,51 @@ function comprimir(file, max = 1600, calidad = 0.75) {
   });
 }
 
-async function agregarFotos(equipoId, archivos) {
+async function agregarMedios(nivel, padreId, archivos) {
+  const etq = S.etiqueta[nivel === 'equipo' ? 'equipo' : 'lugar'];
   for (const file of archivos) {
     try {
-      const data = await comprimir(file);
-      const foto = { id: uid(), equipoId, etiqueta: S.etiquetaFoto, nota: '', archivo: '', driveId: '', url: '', eliminado: false, _pending: true };
-      await DB.put('blobs', { id: foto.id, data });
-      await guardar('fotos', foto);
+      const base = { id: uid(), nivel, padreId, equipoId: nivel === 'equipo' ? padreId : '', etiqueta: etq, nota: '',
+        archivo: '', driveId: '', url: '', eliminado: false, _pending: true };
+      if (String(file.type).startsWith('video/') || /\.(mp4|mov|3gp|webm|m4v)$/i.test(file.name || '')) {
+        if (file.size > MAX_VIDEO_MB * 1048576) { toast(`Video muy grande (${mb(file.size)}). Máximo ${MAX_VIDEO_MB} MB: graba clips más cortos.`, 5000); continue; }
+        const mime = file.type || 'video/mp4';
+        await DB.put('blobs', { id: base.id, blob: new Blob([file], { type: mime }), mime });
+        await guardar('fotos', { ...base, tipo: 'video', mime, tamano: file.size });
+      } else {
+        const data = await comprimir(file);
+        await DB.put('blobs', { id: base.id, data });
+        await guardar('fotos', { ...base, tipo: 'foto', mime: 'image/jpeg', tamano: Math.round(data.length * 0.75) });
+      }
     } catch (e) { toast(e.message); }
   }
-  await pintarFotos(equipoId);
+  await pintarMedios(nivel, padreId);
 }
 
-// Descarga desde el servidor una foto que no está en este equipo y la deja guardada
+async function subirVideo(f, b) {
+  const total = b.blob.size;
+  const datos = { foto: sinDirty(f), total };
+  let r = await api('videoInicio', datos, 90000);
+  let reintentos = 0;
+  while (!r.completo) {
+    const inicio = r.recibido || 0;
+    const parte = b.blob.slice(inicio, Math.min(inicio + CHUNK, total));
+    toast(`Subiendo video ${f.etiqueta}: ${Math.round((inicio / total) * 100)}%`, 8000);
+    try {
+      r = await api('videoParte', { foto: sinDirty(f), inicio, base64: await aBase64(parte) }, 180000);
+    } catch (e) {
+      if (e.message === 'REINICIAR' && reintentos++ < 2) { r = await api('videoInicio', datos, 90000); continue; }
+      throw e;
+    }
+  }
+  return r.foto;
+}
+
+// Descarga desde el servidor una foto que no está en este teléfono y la deja guardada
 const descargando = {};
 async function traerFoto(f) {
   const ya = await DB.get('blobs', f.id);
-  if (ya) return ya.data;
+  if (ya && ya.data) return ya.data;
   if (!f.driveId || !navigator.onLine || !S.usuario) return null;
   if (!descargando[f.id]) {
     descargando[f.id] = api('verFoto', { id: f.id }, 90000)
@@ -236,24 +370,84 @@ async function traerFoto(f) {
   return descargando[f.id];
 }
 
-async function pintarFotos(equipoId) {
+// Descarga un video por partes (2 MB) y lo deja guardado en el teléfono
+async function traerVideo(f, alAvanzar = () => {}) {
+  const ya = await DB.get('blobs', f.id);
+  if (ya && ya.blob) return ya.blob;
+  if (!f.driveId || !navigator.onLine) return null;
+  const partes = [];
+  let inicio = 0, total = 1, mime = f.mime || 'video/mp4';
+  while (inicio < total) {
+    const r = await api('verParte', { id: f.id, inicio }, 120000);
+    total = r.total; if (r.mime) mime = f.mime || r.mime;
+    const bytes = deBase64(r.base64);
+    if (!bytes.length) break;
+    partes.push(bytes);
+    inicio += bytes.length;
+    alAvanzar(inicio, total);
+  }
+  const blob = new Blob(partes, { type: mime });
+  await DB.put('blobs', { id: f.id, blob, mime, remota: true });
+  return blob;
+}
+
+function panelMedios(nivel, titulo = 'Fotos y videos') {
+  const grupo = nivel === 'equipo' ? 'equipo' : 'lugar';
+  const lista = grupo === 'equipo' ? ETIQUETAS_EQUIPO : ETIQUETAS_LUGAR;
+  if (!lista.includes(S.etiqueta[grupo])) S.etiqueta[grupo] = lista[0];
+  return `<section class="panel fotos-panel">
+    <div class="fila-tit"><h3>${esc(titulo)} <span id="nFotos">0</span></h3></div>
+    <div class="solo-edicion">
+      <div class="etiquetas">${lista.map((x) => `<button type="button" class="etq-btn ${x === S.etiqueta[grupo] ? 'activa' : ''}" data-etq="${esc(x)}">${esc(x)}</button>`).join('')}</div>
+      <div class="botones-foto">
+        <label class="btn primario">📷 Foto<input id="inCam" type="file" accept="image/*" capture="environment" hidden></label>
+        <label class="btn primario">🎥 Video<input id="inVid" type="file" accept="video/*" capture="environment" hidden></label>
+        <label class="btn">Galería<input id="inGal" type="file" accept="image/*,video/*" multiple hidden></label>
+      </div>
+    </div>
+    <div id="gridFotos" class="grid-fotos"></div>
+  </section>`;
+}
+
+function activarMedios(nivel, padreId) {
+  const grupo = nivel === 'equipo' ? 'equipo' : 'lugar';
+  $$('.etq-btn').forEach((b) => {
+    b.onclick = () => { S.etiqueta[grupo] = b.dataset.etq; $$('.etq-btn').forEach((x) => x.classList.toggle('activa', x === b)); };
+  });
+  ['#inCam', '#inVid', '#inGal'].forEach((s) => {
+    const el = $(s);
+    if (el) el.onchange = async (ev) => { const files = [...ev.target.files]; ev.target.value = ''; await agregarMedios(nivel, padreId, files); };
+  });
+  pintarMedios(nivel, padreId);
+}
+
+async function pintarMedios(nivel, padreId) {
   const cont = $('#gridFotos');
   if (!cont) return;
-  const fotos = (await hijos('fotos', 'equipoId', equipoId)).sort((a, b) => String(a.creadoEn).localeCompare(String(b.creadoEn)));
-  $('#nFotos').textContent = fotos.length;
-  if (!fotos.length) { cont.innerHTML = '<p class="vacio">Sin fotos. Empieza por la placa.</p>'; return; }
+  const lista = await medios(nivel, padreId);
+  $('#nFotos').textContent = lista.length;
+  if (!lista.length) {
+    cont.innerHTML = `<p class="vacio">${nivel === 'equipo' ? 'Sin fotos. Empieza por la placa.' : 'Sin fotos ni videos todavía.'}</p>`;
+    return;
+  }
   const html = [];
-  for (const f of fotos) {
+  for (const f of lista) {
     const b = await DB.get('blobs', f.id);
-    html.push(`<a class="foto" href="#/foto/${f.id}">
-      ${b ? `<img src="${b.data}" alt="">` : `<div class="sin-local" data-remota="${f.id}">${f.driveId ? (navigator.onLine ? 'Cargando…' : 'Sin señal') : 'Subiendo…'}</div>`}
-      <span class="etq">${esc(f.etiqueta)}</span>
-      ${f._pending ? '<span class="pend" title="Pendiente de subir"></span>' : ''}
-    </a>`);
+    let dentro;
+    if (esVideo(f)) {
+      dentro = b && b.blob
+        ? `<video src="${objURL(b.blob)}#t=0.1" muted playsinline preload="metadata"></video><span class="play">▶</span>`
+        : `<div class="sin-local">▶ Video<br>${f.tamano ? mb(f.tamano) : ''}</div>`;
+    } else {
+      dentro = b && b.data ? `<img src="${b.data}" alt="">`
+        : `<div class="sin-local" data-remota="${f.id}">${f.driveId ? (navigator.onLine ? 'Cargando…' : 'Sin señal') : 'Subiendo…'}</div>`;
+    }
+    html.push(`<a class="foto" href="#/foto/${f.id}">${dentro}
+      <span class="etq">${esVideo(f) ? '🎥 ' : ''}${esc(f.etiqueta)}</span>
+      ${f._pending ? '<span class="pend" title="Pendiente de subir"></span>' : ''}</a>`);
   }
   cont.innerHTML = html.join('');
-  // Fotos que están en Drive pero no en este equipo: se descargan de a una
-  for (const f of fotos) {
+  for (const f of lista) {
     const caja = cont.querySelector(`[data-remota="${f.id}"]`);
     if (!caja || !f.driveId) continue;
     const data = await traerFoto(f);
@@ -294,19 +488,31 @@ function campoHTML(p, valor) {
     <div class="ctrl">${input}${unidad}</div>${ayuda}</label>`;
 }
 
-function gruposHTML(tipo, datos, abiertos = true) {
-  const campos = plantilla(tipo);
-  if (!campos.length) return '';
+function agrupar(campos) {
   const grupos = [];
   campos.forEach((p) => {
     let g = grupos.find((x) => x.nombre === p.grupo);
     if (!g) { g = { nombre: p.grupo, campos: [] }; grupos.push(g); }
     g.campos.push(p);
   });
-  return grupos.map((g) => `<details class="grupo" ${abiertos ? 'open' : ''}>
+  return grupos;
+}
+
+function gruposHTML(tipo, datos, abiertos = true) {
+  return agrupar(plantilla(tipo)).map((g) => `<details class="grupo" ${abiertos ? 'open' : ''}>
       <summary>${esc(g.nombre)}</summary>
       <div class="campos" data-scope="datos">${g.campos.map((p) => campoHTML(p, datos[p.campo])).join('')}</div>
     </details>`).join('');
+}
+
+// Datos guardados que no pertenecen a la plantilla actual (p. ej. al cambiar el tipo de equipo). No se pierden.
+function etiquetaCampo(k) {
+  const p = S.plantillas.find((x) => x.campo === k) || S.plantillas.find((x) => x.campo === k.replace(/^[mr]_/, ''));
+  return p ? p.etiqueta + (p.unidad ? ` [${p.unidad}]` : '') : k;
+}
+function otrosDatos(tipo, datos) {
+  const enPlantilla = new Set(plantilla(tipo).map((p) => p.campo));
+  return Object.entries(datos || {}).filter(([k, v]) => !enPlantilla.has(k) && String(v ?? '').trim());
 }
 
 function leerDatos(contenedor) {
@@ -341,6 +547,7 @@ const FORM_BASE = {
   },
 };
 const RUTA_DE = { sitios: 'sitio', areas: 'area', sistemas: 'sistema', equipos: 'equipo' };
+const ENT_PADRE = { sitioId: 'sitios', areaId: 'areas', sistemaId: 'sistemas' };
 
 /* ===================== Vistas ===================== */
 
@@ -353,7 +560,6 @@ function cabecera(titulo, subtitulo = '', volver = null) {
 }
 
 async function ruta(ent, id) {
-  // Devuelve [sitio, area, sistema] según corresponda
   const out = {};
   if (ent === 'equipos') { out.equipo = await DB.get('equipos', id); id = out.equipo?.sistemaId; ent = 'sistemas'; }
   if (ent === 'sistemas') { out.sistema = await DB.get('sistemas', id); id = out.sistema?.areaId; ent = 'areas'; }
@@ -365,6 +571,10 @@ async function ruta(ent, id) {
 function tarjeta(href, titulo, sub, derecha = '', extra = '') {
   return `<a class="tarjeta" href="${href}">${extra}<div class="tx"><div class="t1">${titulo}</div><div class="t2">${sub}</div></div>
     <div class="der">${derecha}<svg viewBox="0 0 24 24" class="flecha"><path d="M9 5l7 7-7 7"/></svg></div></a>`;
+}
+
+function avisoLectura(sitio) {
+  return `<div class="aviso-lectura">Solo lectura · Responsable: ${esc(nombreDe(sitio?.dueno) || sitio?.creadoPor || '—')}. Pídele que te agregue como colaborador para editar.</div>`;
 }
 
 function esperarGoogle(ms = 10000) {
@@ -394,7 +604,7 @@ async function vistaLogin() {
       ? 'Tu sesión venció. Lo que tienes en este teléfono está a salvo; inicia sesión para seguir sincronizando.'
       : 'Entra con tu cuenta de Google de la empresa. La primera vez necesitas señal; después la app funciona sin conexión.'}</p>
     <div id="gBtn" class="g-btn"><p class="nota">Cargando…</p></div>
-    <p class="nota centro">Solo cuentas @${esc(CONFIG.DOMINIO)}</p>
+    <p class="nota centro">Solo cuentas @${esc(CONFIG.DOMINIO)} autorizadas por el administrador</p>
     ${urlConfig ? '' : `<details open><summary>Servidor</summary>
       <label class="campo"><span class="lbl">URL de Apps Script (/exec)</span><div class="ctrl"><input id="inUrl" value="${esc(urlGuardada)}"></div></label>
     </details>`}
@@ -421,17 +631,17 @@ async function vistaLogin() {
         if (reingreso && S.usuario.email && S.usuario.email !== r.email && (await contarPendientes())) {
           throw new Error(`Hay cambios sin subir de ${S.usuario.email}. Inicia sesión con esa cuenta.`);
         }
-        S.usuario = { nombre: r.usuario, email: r.email, sesion: r.sesion };
+        S.usuario = { nombre: r.usuario, email: r.email, sesion: r.sesion, rol: r.rol || 'tecnico' };
         S.sesionVencida = false;
         avisoSesion();
         await DB.setMeta('apiUrl', S.apiUrl);
         await DB.setMeta('usuario', S.usuario);
         iniciarSesion();
-        await sincronizar({ completa: !reingreso });
+        if (await sincronizar({ completa: true })) await DB.setMeta('migradoV2', true);
         location.hash = '#/';
         render();
       } catch (e) {
-        toast(e.message === 'Failed to fetch' ? 'Sin conexión con el servidor. Revisa la URL y la señal.' : e.message, 5000);
+        toast(e.message === 'Failed to fetch' ? 'Sin conexión con el servidor. Revisa la URL y la señal.' : e.message, 7000);
         vistaLogin();
       }
     },
@@ -441,7 +651,7 @@ async function vistaLogin() {
 }
 
 async function vistaInicio() {
-  cabecera(CONFIG.NOMBRE_APP, S.usuario.nombre);
+  cabecera(CONFIG.NOMBRE_APP, S.usuario.nombre + (esAdmin() ? ' · Admin' : ''));
   const [sitios, areas, sistemas, equipos] = await Promise.all(['sitios', 'areas', 'sistemas', 'equipos'].map((e) => DB.all(e)));
   const area = Object.fromEntries(areas.map((a) => [a.id, a]));
   const sis = Object.fromEntries(sistemas.map((s) => [s.id, s]));
@@ -451,15 +661,19 @@ async function vistaInicio() {
     if (a) nEq[a.sitioId] = (nEq[a.sitioId] || 0) + 1;
   });
   const lista = sitios.filter(vivo).sort((a, b) => (a.cliente + a.nombre).localeCompare(b.cliente + b.nombre));
+  const mios = lista.filter((s) => puedeEditarSitio(s) && !(esAdmin() && !esDuenoSitio(s) && !listaCorreos(s.colaboradores).includes(S.usuario.email)));
+  const otros = lista.filter((s) => !mios.includes(s));
+  const tarjetaSitio = (s) => tarjeta(`#/sitio/${s.id}`, `${esc(s.nombre)} ${etiquetaRol(s)}`, esc(s.cliente) + (s.ubicacion ? ' · ' + esc(s.ubicacion) : ''),
+    `<span class="cnt">${nEq[s.id] || 0} eq.</span>`);
   $('#app').innerHTML = `
     <div class="buscar"><input id="q" type="search" placeholder="Buscar equipo por tag, marca, modelo o serie…"></div>
     <div id="resultados"></div>
     <div id="listaSitios">
-      <h3 class="seccion">Sitios <span>${lista.length}</span></h3>
-      ${lista.length ? lista.map((s) => tarjeta(`#/sitio/${s.id}`, esc(s.nombre), esc(s.cliente) + (s.ubicacion ? ' · ' + esc(s.ubicacion) : ''),
-        `<span class="cnt">${nEq[s.id] || 0} eq.</span>`)).join('') : '<p class="vacio">Aún no hay sitios. Crea el primero.</p>'}
+      <h3 class="seccion">Mis levantamientos <span>${mios.length}</span></h3>
+      ${mios.length ? mios.map(tarjetaSitio).join('') : `<p class="vacio">${puedeCrearSitio() ? 'Aún no tienes levantamientos. Crea el primero.' : 'No tienes levantamientos asignados.'}</p>`}
+      ${otros.length ? `<h3 class="seccion">Otros levantamientos <span>${otros.length}</span></h3>${otros.map(tarjetaSitio).join('')}` : ''}
     </div>
-    <button class="fab" onclick="location.hash='#/nuevo/sitios/-'">+ Nuevo sitio</button>`;
+    ${puedeCrearSitio() ? `<button class="fab" onclick="location.hash='#/nuevo/sitios/-'">+ Nuevo sitio</button>` : ''}`;
   $('#q').oninput = debounce(async (ev) => {
     const q = ev.target.value.trim().toLowerCase();
     $('#listaSitios').hidden = !!q;
@@ -473,41 +687,99 @@ async function vistaInicio() {
   }, 200);
 }
 
+function panelEquipoTrabajo(sitio) {
+  const gestiona = gestionaSitio(sitio);
+  const colab = listaCorreos(sitio.colaboradores);
+  const candidatos = S.usuarios.filter((u) => u.email !== sitio.dueno && !colab.includes(u.email));
+  return `<div class="panel equipo-trabajo">
+    <h3 class="sub">Equipo del levantamiento</h3>
+    <div><b>Responsable:</b> ${esc(nombreDe(sitio.dueno) || sitio.creadoPor)} <span class="nota-mini">${esc(sitio.dueno || '')}</span></div>
+    <div class="chips"><b>Colaboradores:</b> ${colab.length ? colab.map((c) => `<span class="chip">${esc(nombreDe(c))}${gestiona ? ` <button class="x" data-quitar="${esc(c)}" aria-label="Quitar">✕</button>` : ''}</span>`).join('') : '<span class="nota-mini">ninguno</span>'}</div>
+    ${gestiona ? `<div class="fila-add">
+        <div class="ctrl"><select id="selColab"><option value="">Agregar colaborador…</option>${candidatos.map((u) => `<option value="${esc(u.email)}">${esc(u.nombre)} (${esc(u.email)})</option>`).join('')}</select></div>
+        <button class="btn" id="btnColab">Agregar</button>
+      </div>
+      <p class="nota">Los colaboradores pueden editar este levantamiento. Solo aparecen usuarios autorizados en la app.${S.usuarios.length ? '' : ' Sincroniza con señal para cargar la lista.'}</p>` : ''}
+    ${esAdmin() ? `<div class="fila-add"><div class="ctrl"><select id="selDueno">${[...new Map([[sitio.dueno, nombreDe(sitio.dueno)], ...S.usuarios.map((u) => [u.email, u.nombre])])]
+        .filter(([e]) => e).map(([e, n]) => `<option value="${esc(e)}" ${e === sitio.dueno ? 'selected' : ''}>Responsable: ${esc(n)}</option>`).join('')}</select></div></div>` : ''}
+  </div>`;
+}
+
+function activarEquipoTrabajo(sitio) {
+  const cambiar = async (fn) => {
+    const s = await DB.get('sitios', sitio.id);
+    fn(s);
+    await guardar('sitios', s);
+    toast('Guardado ✓ (se aplica al sincronizar)');
+    render();
+    sincronizar({ silencioso: true });
+  };
+  $$('[data-quitar]').forEach((b) => {
+    b.onclick = () => cambiar((s) => { s.colaboradores = listaCorreos(s.colaboradores).filter((c) => c !== b.dataset.quitar).join(','); });
+  });
+  const add = $('#btnColab');
+  if (add) add.onclick = () => {
+    const v = $('#selColab').value;
+    if (!v) return toast('Elige un usuario');
+    cambiar((s) => { s.colaboradores = [...listaCorreos(s.colaboradores), v].join(','); });
+  };
+  const d = $('#selDueno');
+  if (d) d.onchange = () => {
+    if (!confirm(`¿Cambiar el responsable a ${nombreDe(d.value)}?`)) { d.value = sitio.dueno; return; }
+    cambiar((s) => { const ant = s.dueno; s.dueno = d.value; s.colaboradores = [...listaCorreos(s.colaboradores).filter((c) => c !== d.value), ant].filter(Boolean).join(','); });
+  };
+}
+
 async function vistaSitio(id) {
   const sitio = await DB.get('sitios', id);
   if (!vivo(sitio)) { location.hash = '#/'; return; }
+  const ed = puedeEditarSitio(sitio);
   cabecera(sitio.nombre, sitio.cliente, '#/');
   const areas = (await hijos('areas', 'sitioId', id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
   const sistemas = (await DB.all('sistemas')).filter(vivo);
   $('#app').innerHTML = `
+    ${ed ? '' : avisoLectura(sitio)}
     <div class="panel info">
       ${sitio.ubicacion ? `<div><b>Ubicación:</b> ${esc(sitio.ubicacion)}</div>` : ''}
       ${sitio.contacto ? `<div><b>Contacto:</b> ${esc(sitio.contacto)}</div>` : ''}
       ${sitio.notas ? `<div class="notas">${esc(sitio.notas)}</div>` : ''}
-      <a class="btn chico" href="#/form/sitios/${id}">Editar sitio</a>
+      <div class="acciones-fila">
+        ${ed ? `<a class="btn chico" href="#/form/sitios/${id}">Editar sitio</a>` : ''}
+        <a class="btn chico primario" href="#/reporte/${id}">📄 Informe PDF / fotos</a>
+      </div>
     </div>
+    ${panelEquipoTrabajo(sitio)}
+    <div id="medios">${panelMedios('sitio', 'Registro general del sitio (fotos y videos)')}</div>
     <h3 class="seccion">Áreas <span>${areas.length}</span></h3>
     ${areas.length ? areas.map((a) => tarjeta(`#/area/${a.id}`, esc(a.nombre), esc(a.notas || ''),
       `<span class="cnt">${sistemas.filter((s) => s.areaId === a.id).length} sist.</span>`)).join('') : '<p class="vacio">Agrega las áreas o zonas que vas a recorrer.</p>'}
-    <button class="fab" onclick="location.hash='#/nuevo/areas/${id}'">+ Nueva área</button>`;
+    ${ed ? `<button class="fab" onclick="location.hash='#/nuevo/areas/${id}'">+ Nueva área</button>` : ''}`;
+  if (!ed) bloquear($('#medios'));
+  activarEquipoTrabajo(sitio);
+  activarMedios('sitio', id);
 }
 
 async function vistaArea(id) {
   const { area, sitio } = await ruta('areas', id);
   if (!vivo(area)) { location.hash = '#/'; return; }
+  const ed = puedeEditarSitio(sitio);
   cabecera(area.nombre, sitio?.nombre || '', `#/sitio/${area.sitioId}`);
   const sistemas = (await hijos('sistemas', 'areaId', id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
   const equipos = (await DB.all('equipos')).filter(vivo);
   $('#app').innerHTML = `
-    <div class="panel info">${area.notas ? `<div class="notas">${esc(area.notas)}</div>` : ''}
-      <a class="btn chico" href="#/form/areas/${id}">Editar área</a></div>
+    ${ed ? '' : avisoLectura(sitio)}
+    ${area.notas || ed ? `<div class="panel info">${area.notas ? `<div class="notas">${esc(area.notas)}</div>` : ''}
+      ${ed ? `<a class="btn chico" href="#/form/areas/${id}">Editar área</a>` : ''}</div>` : ''}
+    <div id="medios">${panelMedios('area', 'Fotos y videos del área')}</div>
     <h3 class="seccion">Sistemas <span>${sistemas.length}</span></h3>
     ${sistemas.length ? sistemas.map((s) => {
       const eqs = equipos.filter((e) => e.sistemaId === s.id).sort((a, b) => a.orden - b.orden);
       return tarjeta(`#/sistema/${s.id}`, esc(s.nombre), eqs.map((e) => esc(e.tag)).join(' → ') || esc(s.datos?.aplicacion || 'Sin equipos'),
         `<span class="cnt">${eqs.length} eq.</span>`);
-    }).join('') : '<p class="vacio">Un sistema es un accionamiento completo: ej. motor → acople → reductor.</p>'}
-    <button class="fab" onclick="location.hash='#/nuevo/sistemas/${id}'">+ Nuevo sistema</button>`;
+    }).join('') : '<p class="vacio">Los sistemas son opcionales. Un sistema es un accionamiento completo: ej. motor → acople → reductor.</p>'}
+    ${ed ? `<button class="fab" onclick="location.hash='#/nuevo/sistemas/${id}'">+ Nuevo sistema</button>` : ''}`;
+  if (!ed) bloquear($('#medios'));
+  activarMedios('area', id);
 }
 
 function chipTipo(tipo) {
@@ -518,37 +790,43 @@ function chipTipo(tipo) {
 async function vistaSistema(id) {
   const { sistema, area, sitio } = await ruta('sistemas', id);
   if (!vivo(sistema)) { location.hash = '#/'; return; }
+  const ed = puedeEditarSitio(sitio);
   cabecera(sistema.nombre, [sitio?.nombre, area?.nombre].filter(Boolean).join(' › '), `#/area/${sistema.areaId}`);
   const equipos = (await hijos('equipos', 'sistemaId', id)).sort((a, b) => a.orden - b.orden);
-  const fotos = (await DB.all('fotos')).filter(vivo);
+  const fotos = (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === 'equipo');
   const d = sistema.datos || {};
   const resumen = plantilla('_sistema').filter((p) => d[p.campo]).slice(0, 4)
     .map((p) => `<div><b>${esc(p.etiqueta)}:</b> ${esc(d[p.campo])} ${esc(p.unidad)}</div>`).join('');
   $('#app').innerHTML = `
+    ${ed ? '' : avisoLectura(sitio)}
     <div class="panel info">${resumen || '<div class="nota">Sin datos de aplicación todavía.</div>'}
-      <a class="btn chico" href="#/form/sistemas/${id}">Editar sistema / aplicación</a></div>
+      <a class="btn chico" href="#/form/sistemas/${id}">${ed ? 'Editar sistema / aplicación' : 'Ver datos del sistema'}</a></div>
+    <div id="medios">${panelMedios('sistema', 'Fotos y videos del sistema')}</div>
     <h3 class="seccion">Equipos en orden de transmisión <span>${equipos.length}</span></h3>
     <div class="cadena">
     ${equipos.length ? equipos.map((e, i) => {
       const av = avance(e.tipo, e.datos);
-      const nf = fotos.filter((f) => f.equipoId === e.id).length;
+      const nf = fotos.filter((f) => padreDe(f) === e.id).length;
       return `<div class="eslabon">
         ${tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} <small>${esc(infoTipo(e.tipo).nombre)}</small>`,
           `${esc([e.marca, e.modelo].filter(Boolean).join(' ') || 'Sin marca/modelo')}`,
           `<span class="estado" style="background:${COLOR_ESTADO[e.estado] || '#999'}" title="${esc(e.estado)}"></span>
-           <span class="cnt">${nf} foto${nf === 1 ? '' : 's'} · ${av.ok}/${av.total} oblig.</span>`, chipTipo(e.tipo))}
-        <div class="mover">
+           <span class="cnt">${nf} archivo${nf === 1 ? '' : 's'} · ${av.ok}/${av.total} oblig.</span>`, chipTipo(e.tipo))}
+        ${ed ? `<div class="mover">
           <button ${i === 0 ? 'disabled' : ''} onclick="moverEquipo('${e.id}',-1)" aria-label="Subir">▲</button>
           <button ${i === equipos.length - 1 ? 'disabled' : ''} onclick="moverEquipo('${e.id}',1)" aria-label="Bajar">▼</button>
-        </div>
-      </div>${i < equipos.length - 1 ? '<div class="conector">↓</div>' : ''}`;
+        </div>` : ''}
+      </div>${i < equipos.length - 1 ? `<div class="conector" ${ed ? '' : 'style="margin-right:0"'}>↓</div>` : ''}`;
     }).join('') : '<p class="vacio">Agrega los equipos en el orden de la transmisión: motor → acople → reductor → carga. El variador o tablero también van aquí aunque estén en otra sala.</p>'}
     </div>
-    <button class="fab" onclick="elegirTipo('${id}')">+ Agregar equipo</button>`;
+    ${ed ? `<button class="fab" onclick="elegirTipo('${id}')">+ Agregar equipo</button>` : ''}`;
+  if (!ed) bloquear($('#medios'));
+  activarMedios('sistema', id);
 }
 
 async function moverEquipo(id, delta) {
   const e = await DB.get('equipos', id);
+  if (!(await puedeEditarEnt('equipos', e))) return;
   const lista = (await hijos('equipos', 'sistemaId', e.sistemaId)).sort((a, b) => a.orden - b.orden);
   lista.forEach((x, i) => { x.orden = i + 1; });
   const i = lista.findIndex((x) => x.id === id);
@@ -559,27 +837,31 @@ async function moverEquipo(id, delta) {
   render();
 }
 
-function elegirTipo(sistemaId) {
-  const tipos = tiposDisponibles();
+function modalTipos(titulo, alElegir, actual = null) {
+  const tipos = tiposDisponibles().filter((t) => t !== actual);
   const fondo = document.createElement('div');
   fondo.className = 'modal';
-  fondo.innerHTML = `<div class="hoja"><h3>¿Qué equipo vas a levantar?</h3>
+  fondo.innerHTML = `<div class="hoja"><h3>${esc(titulo)}</h3>
     ${tipos.length ? tipos.map((t) => `<button class="opcion" data-t="${esc(t)}">${chipTipo(t)} ${esc(infoTipo(t).nombre)}</button>`).join('')
       : '<p class="vacio">No hay plantillas. Sincroniza con señal para descargarlas.</p>'}
     <button class="btn" data-cerrar>Cancelar</button></div>`;
   document.body.appendChild(fondo);
   fondo.onclick = async (ev) => {
     const b = ev.target.closest('[data-t]');
-    if (b) {
-      fondo.remove();
-      const id = await crearEquipo(sistemaId, b.dataset.t);
-      location.hash = `#/equipo/${id}`;
-    } else if (ev.target === fondo || ev.target.hasAttribute('data-cerrar')) fondo.remove();
+    if (b) { fondo.remove(); alElegir(b.dataset.t); }
+    else if (ev.target === fondo || ev.target.hasAttribute('data-cerrar')) fondo.remove();
   };
 }
 
-async function sugerirTag(sistemaId, tipo) {
-  const eqs = await hijos('equipos', 'sistemaId', sistemaId);
+function elegirTipo(sistemaId) {
+  modalTipos('¿Qué equipo vas a levantar?', async (t) => {
+    const id = await crearEquipo(sistemaId, t);
+    location.hash = `#/equipo/${id}`;
+  });
+}
+
+async function sugerirTag(sistemaId, tipo, excluir = null) {
+  const eqs = (await hijos('equipos', 'sistemaId', sistemaId)).filter((e) => e.id !== excluir);
   const pref = infoTipo(tipo).pref;
   const n = eqs.filter((e) => e.tipo === tipo).length + 1;
   return `${pref}-${String(n).padStart(2, '0')}`;
@@ -598,26 +880,62 @@ async function crearEquipo(sistemaId, tipo, base = null) {
   return e.id;
 }
 
+// Convierte los datos al cambiar el tipo (motor ⇄ motorreductor ⇄ reductor). Nada se borra.
+function convertirDatos(datos, de, a) {
+  const d = { ...(datos || {}) };
+  const tiene = (k) => String(d[k] ?? '').trim() !== '';
+  const lleno = (v) => String(v ?? '').trim() !== '';
+  if (a === 'motorreductor' && (de === 'motor' || de === 'reductor')) {
+    const p = de === 'motor' ? 'm_' : 'r_';
+    Object.entries(datos || {}).forEach(([k, v]) => { if (!/^[mr]_/.test(k) && lleno(v) && !tiene(p + k)) d[p + k] = v; });
+    if (de === 'reductor') {
+      if (lleno(datos.rpmEntrada) && !tiene('m_rpm')) d.m_rpm = datos.rpmEntrada;
+      if (lleno(datos.potenciaNominal) && !tiene('m_potencia')) { d.m_potencia = datos.potenciaNominal; if (!tiene('m_unidadPotencia')) d.m_unidadPotencia = 'kW'; }
+    }
+  }
+  if (de === 'motorreductor' && (a === 'motor' || a === 'reductor')) {
+    const p = a === 'motor' ? 'm_' : 'r_';
+    Object.entries(datos || {}).forEach(([k, v]) => { if (k.startsWith(p) && lleno(v) && !tiene(k.slice(2))) d[k.slice(2)] = v; });
+    if (a === 'reductor') {
+      if (lleno(datos.m_rpm) && !tiene('rpmEntrada')) d.rpmEntrada = datos.m_rpm;
+      if (lleno(datos.m_potencia) && !tiene('potenciaNominal')) d.potenciaNominal = datos.m_potencia;
+    }
+  }
+  return d;
+}
+
+async function cambiarTipo(id) {
+  const e = await DB.get('equipos', id);
+  modalTipos(`Cambiar ${e.tag} (${infoTipo(e.tipo).nombre}) a…`, async (nuevo) => {
+    if (!confirm(`¿Cambiar ${e.tag} de ${infoTipo(e.tipo).nombre} a ${infoTipo(nuevo).nombre}?\n\nLos datos que coinciden se pasan al nuevo formulario y el resto queda guardado en "Otros datos guardados". Las fotos se mantienen.`)) return;
+    const actual = await DB.get('equipos', id);
+    const viejoPref = infoTipo(actual.tipo).pref;
+    actual.datos = convertirDatos(actual.datos, actual.tipo, nuevo);
+    if (new RegExp(`^${viejoPref}-\\d+$`).test(actual.tag)) actual.tag = await sugerirTag(actual.sistemaId, nuevo, id);
+    actual.tipo = nuevo;
+    await guardar('equipos', actual);
+    toast(`Ahora es ${infoTipo(nuevo).nombre} ✓`);
+    render();
+  }, e.tipo);
+}
+
 async function vistaEquipo(id) {
-  const { equipo: e, sistema, area } = await ruta('equipos', id);
+  const { equipo: e, sistema, area, sitio } = await ruta('equipos', id);
   if (!vivo(e)) { location.hash = '#/'; return; }
+  const ed = puedeEditarSitio(sitio);
   const t = infoTipo(e.tipo);
   cabecera(`${e.tag} · ${t.nombre}`, [area?.nombre, sistema?.nombre].filter(Boolean).join(' › '), `#/sistema/${e.sistemaId}`);
   e.datos = e.datos || {};
+  const otros = otrosDatos(e.tipo, e.datos);
   $('#app').innerHTML = `
+    ${ed ? '' : avisoLectura(sitio)}
     <form id="fEq" class="formulario" autocomplete="off" onsubmit="return false">
       <div class="guardado" id="guardado">Guardado en el equipo ✓</div>
-      <section class="panel fotos-panel">
-        <div class="fila-tit"><h3>Fotos <span id="nFotos">0</span></h3></div>
-        <div class="etiquetas">${ETIQUETAS_FOTO.map((x) => `<button type="button" class="etq-btn ${x === S.etiquetaFoto ? 'activa' : ''}" data-etq="${esc(x)}">${esc(x)}</button>`).join('')}</div>
-        <div class="botones-foto">
-          <label class="btn primario">📷 Tomar foto<input id="inCam" type="file" accept="image/*" capture="environment" hidden></label>
-          <label class="btn">Galería<input id="inGal" type="file" accept="image/*" multiple hidden></label>
-        </div>
-        <div id="gridFotos" class="grid-fotos"></div>
-      </section>
+      ${panelMedios('equipo')}
 
       <details class="grupo" open><summary>Identificación</summary><div class="campos" data-scope="base">
+        <div class="campo"><span class="lbl">Tipo de equipo</span><div class="ctrl tipo-actual">${chipTipo(e.tipo)} <b>${esc(t.nombre)}</b>
+          <button type="button" class="btn chico solo-edicion" id="btnTipo">Cambiar tipo</button></div></div>
         <label class="campo"><span class="lbl">Tag / código <b class="req">*</b></span><div class="ctrl"><input data-b="tag" value="${esc(e.tag)}"></div><small>Como está marcado en planta, o el sugerido</small></label>
         <label class="campo"><span class="lbl">Marca</span><div class="ctrl"><input data-b="marca" value="${esc(e.marca)}" list="marcas"></div></label>
         <label class="campo"><span class="lbl">Modelo</span><div class="ctrl"><input data-b="modelo" value="${esc(e.modelo)}"></div></label>
@@ -632,13 +950,20 @@ async function vistaEquipo(id) {
         <label class="campo"><span class="lbl">Observaciones / hallazgos</span><div class="ctrl"><textarea data-b="observaciones" rows="4">${esc(e.observaciones)}</textarea></div></label>
       </div></details>
 
-      <div class="acciones">
+      ${otros.length ? `<details class="grupo"><summary>Otros datos guardados (${otros.length})</summary>
+        <div class="campos"><p class="nota">Datos ingresados con otro tipo de equipo o con una versión anterior del formulario. Se conservan y no se pierden.</p>
+        ${otros.map(([k, v]) => `<div class="campo"><span class="lbl">${esc(etiquetaCampo(k))}</span><div class="valor">${esc(v)}</div></div>`).join('')}</div></details>` : ''}
+
+      <div class="acciones solo-edicion">
         <button type="button" class="btn" id="btnDuplicar">Duplicar equipo</button>
         <button type="button" class="btn peligro" id="btnEliminar">Eliminar</button>
       </div>
     </form>`;
 
   const form = $('#fEq');
+  activarMedios('equipo', id);
+  if (!ed) { bloquear(form); return; }
+
   const guardarEq = async () => {
     const actual = await DB.get('equipos', id);
     $$('[data-b]', form).forEach((el) => { actual[el.dataset.b] = el.value.trim(); });
@@ -651,15 +976,12 @@ async function vistaEquipo(id) {
     $('#titulo').textContent = `${actual.tag} · ${t.nombre}`;
     const g = $('#guardado'); g.classList.add('visible'); clearTimeout(g._t); g._t = setTimeout(() => g.classList.remove('visible'), 1200);
   };
-  form.addEventListener('input', debounce(guardarEq, 600));
-  form.addEventListener('change', guardarEq);
+  const enMedios = (ev) => ev.target.closest('.fotos-panel');
+  const guardarDeb = debounce(guardarEq, 600);
+  form.addEventListener('input', (ev) => { if (!enMedios(ev)) guardarDeb(); });
+  form.addEventListener('change', (ev) => { if (!enMedios(ev)) guardarEq(); });
 
-  $$('.etq-btn', form).forEach((b) => {
-    b.onclick = () => { S.etiquetaFoto = b.dataset.etq; $$('.etq-btn', form).forEach((x) => x.classList.toggle('activa', x === b)); };
-  });
-  ['#inCam', '#inGal'].forEach((s) => {
-    $(s).onchange = async (ev) => { const files = [...ev.target.files]; ev.target.value = ''; await agregarFotos(id, files); };
-  });
+  $('#btnTipo').onclick = () => cambiarTipo(id);
   $('#btnEliminar').onclick = async () => {
     if (!confirm(`¿Eliminar ${e.tag}? Se ocultará para todos los técnicos.`)) return;
     const actual = await DB.get('equipos', id);
@@ -673,34 +995,55 @@ async function vistaEquipo(id) {
     toast('Equipo duplicado (sin fotos ni N° de serie)');
     location.hash = `#/equipo/${nuevo}`;
   };
-  pintarFotos(id);
 }
 
 async function vistaFoto(id) {
   const f = await DB.get('fotos', id);
   if (!vivo(f)) { history.back(); return; }
-  const eq = await DB.get('equipos', f.equipoId);
-  cabecera(`Foto · ${f.etiqueta}`, eq ? eq.tag : '', `#/equipo/${f.equipoId}`);
+  const nivel = nivelDe(f), padre = padreDe(f);
+  const p = await DB.get(ENT_NIVEL[nivel], padre);
+  const ed = await puedeEditarEnt('fotos', f);
+  const volver = rutaNivel(nivel, padre);
+  cabecera(`${esVideo(f) ? 'Video' : 'Foto'} · ${f.etiqueta}`, p ? (p.tag || p.nombre || '') : '', volver);
   const b = await DB.get('blobs', id);
+  const lista = nivel === 'equipo' ? ETIQUETAS_EQUIPO : ETIQUETAS_LUGAR;
+  let visor;
+  if (esVideo(f)) {
+    visor = b && b.blob ? `<video src="${objURL(b.blob)}" controls playsinline></video>`
+      : (f.driveId ? `<div class="sin-local grande">Video en Drive (${mb(f.tamano)}).<br><br>
+          <button class="btn primario siempre-activo" id="btnBajarVideo">Descargar para ver</button></div>`
+        : '<div class="sin-local grande">Este video se grabó en otro teléfono y aún no se sube a Drive.</div>');
+  } else {
+    visor = b && b.data ? `<img src="${b.data}" alt="">` : `<div class="sin-local grande">${f.driveId ? (navigator.onLine ? 'Cargando foto…' : 'Esta foto está en Drive. Conéctate a internet para verla.') : 'Esta foto se tomó en otro equipo y aún no se sube a Drive.'}</div>`;
+  }
   $('#app').innerHTML = `
-    <div class="visor" id="visor">${b ? `<img src="${b.data}" alt="">` : `<div class="sin-local grande">${f.driveId ? (navigator.onLine ? 'Cargando foto…' : 'Esta foto está en Drive. Conéctate a internet para verla.') : 'Esta foto se tomó en otro equipo y aún no se sube a Drive.'}</div>`}</div>
-    <div class="panel">
-      <label class="campo"><span class="lbl">Etiqueta</span><div class="ctrl"><select id="fEtq">${ETIQUETAS_FOTO.map((x) => `<option ${x === f.etiqueta ? 'selected' : ''}>${x}</option>`).join('')}</select></div></label>
+    <div class="visor" id="visor">${visor}</div>
+    <div class="panel" id="panelFoto">
+      <label class="campo"><span class="lbl">Etiqueta</span><div class="ctrl"><select id="fEtq">${[...new Set([...lista, f.etiqueta])].map((x) => `<option ${x === f.etiqueta ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div></label>
       <label class="campo"><span class="lbl">Nota</span><div class="ctrl"><input id="fNota" value="${esc(f.nota)}" placeholder="Ej: medida de eje con pie de metro"></div></label>
-      <div class="nota">${f._pending ? 'Pendiente de subir a Drive' : (f.driveId ? 'Guardada en Drive' : '')} · ${esc(f.creadoPor || '')} · ${fecha(f.creadoEn)}</div>
+      <div class="nota">${f._pending ? 'Pendiente de subir a Drive' : (f.driveId ? 'Guardado en Drive' : '')} · ${esc(f.creadoPor || '')} · ${fecha(f.creadoEn)}${f.tamano ? ' · ' + mb(f.tamano) : ''}</div>
       <div class="acciones">
-        <a class="btn primario" href="#/equipo/${f.equipoId}">Listo</a>
-        <button class="btn peligro" id="btnBorrarFoto">Eliminar foto</button>
+        <a class="btn primario" href="${volver}">Listo</a>
+        <button class="btn peligro solo-edicion" id="btnBorrarFoto">Eliminar</button>
       </div>
     </div>`;
-  if (!b && f.driveId) {
+  if (!esVideo(f) && !b && f.driveId) {
     traerFoto(f).then((data) => {
       const v = $('#visor');
       if (!v) return;
-      if (data) v.innerHTML = `<img src="${data}" alt="">`;
-      else v.innerHTML = '<div class="sin-local grande">No se pudo cargar la foto. Revisa la señal.</div>';
+      v.innerHTML = data ? `<img src="${data}" alt="">` : '<div class="sin-local grande">No se pudo cargar la foto. Revisa la señal.</div>';
     });
   }
+  const bajar = $('#btnBajarVideo');
+  if (bajar) bajar.onclick = async () => {
+    bajar.disabled = true;
+    try {
+      const blob = await traerVideo(f, (n, t) => { bajar.textContent = `Descargando ${Math.round((n / t) * 100)}%…`; });
+      if (blob) $('#visor').innerHTML = `<video src="${objURL(blob)}" controls playsinline autoplay></video>`;
+      else { bajar.disabled = false; bajar.textContent = 'Sin señal. Reintentar'; }
+    } catch (e) { bajar.disabled = false; bajar.textContent = 'Reintentar'; toast(e.message, 5000); }
+  };
+  if (!ed) { bloquear($('#panelFoto')); return; }
   const guardarF = async () => {
     const a = await DB.get('fotos', id);
     a.etiqueta = $('#fEtq').value; a.nota = $('#fNota').value.trim();
@@ -709,23 +1052,28 @@ async function vistaFoto(id) {
   $('#fEtq').onchange = guardarF;
   $('#fNota').oninput = debounce(guardarF, 500);
   $('#btnBorrarFoto').onclick = async () => {
-    if (!confirm('¿Eliminar esta foto?')) return;
+    if (!confirm(`¿Eliminar ${esVideo(f) ? 'este video' : 'esta foto'}?`)) return;
     const a = await DB.get('fotos', id);
     if (a._pending) { await DB.del('fotos', id); } else { a.eliminado = true; await guardar('fotos', a); }
     await DB.del('blobs', id);
     actualizarBadge();
-    location.hash = `#/equipo/${a.equipoId}`;
+    location.hash = volver;
   };
 }
 
 async function vistaForm(ent, id, padreId) {
   const def = FORM_BASE[ent];
+  if (!def) { location.hash = '#/'; return; }
   const nuevo = !id;
   const rec = nuevo ? { datos: {} } : await DB.get(ent, id);
   if (!rec) { location.hash = '#/'; return; }
   rec.datos = rec.datos || {};
-  const volver = nuevo ? (def.padre ? `#/${RUTA_DE[{ sitioId: 'sitios', areaId: 'areas' }[def.padre]]}/${padreId}` : '#/') : `#/${RUTA_DE[ent]}/${id}`;
-  cabecera(`${nuevo ? 'Nuevo' : 'Editar'} ${def.titulo.toLowerCase()}`, '', volver);
+  let ed;
+  if (nuevo) ed = def.padre ? await puedeEditarEnt(ENT_PADRE[def.padre], await DB.get(ENT_PADRE[def.padre], padreId)) : puedeCrearSitio();
+  else ed = await puedeEditarEnt(ent, rec);
+  if (nuevo && !ed) { toast('No tienes permiso para agregar aquí'); history.back(); return; }
+  const volver = nuevo ? (def.padre ? `#/${RUTA_DE[ENT_PADRE[def.padre]]}/${padreId}` : '#/') : `#/${RUTA_DE[ent]}/${id}`;
+  cabecera(`${nuevo ? 'Nuevo' : (ed ? 'Editar' : 'Ver')} ${def.titulo.toLowerCase()}`, '', volver);
   $('#app').innerHTML = `<form id="fGen" class="formulario" autocomplete="off">
     <div class="panel"><div class="campos">
     ${def.campos.map((c) => `<label class="campo"><span class="lbl">${esc(c.l)} ${c.req ? '<b class="req">*</b>' : ''}</span>
@@ -733,15 +1081,17 @@ async function vistaForm(ent, id, padreId) {
       ${c.ayuda ? `<small>${esc(c.ayuda)}</small>` : ''}</label>`).join('')}
     </div></div>
     ${def.plantilla ? gruposHTML(def.plantilla, rec.datos) : ''}
-    <div class="acciones">
+    <div class="acciones solo-edicion">
       <button class="btn primario" type="submit">Guardar</button>
       ${nuevo ? '' : '<button type="button" class="btn peligro" id="btnEliminarGen">Eliminar</button>'}
     </div></form>`;
+  if (!ed) { bloquear($('#fGen')); return; }
   $('#fGen').onsubmit = async (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);
     const r = nuevo ? { id: uid(), eliminado: false, datos: {} } : await DB.get(ent, id);
     if (nuevo && def.padre) r[def.padre] = padreId;
+    if (nuevo && ent === 'sitios') { r.dueno = S.usuario.email; r.colaboradores = ''; }
     def.campos.forEach((c) => { r[c.k] = (f.get(c.k) || '').trim(); });
     if (def.plantilla) r.datos = { ...(r.datos || {}), ...leerDatos(ev.target) };
     await guardar(ent, r);
@@ -758,28 +1108,104 @@ async function vistaForm(ent, id, padreId) {
       const r = await DB.get(ent, id);
       r.eliminado = true;
       await guardar(ent, r);
-      location.hash = def.padre ? `#/${RUTA_DE[{ sitioId: 'sitios', areaId: 'areas' }[def.padre]]}/${r[def.padre]}` : '#/';
+      location.hash = def.padre ? `#/${RUTA_DE[ENT_PADRE[def.padre]]}/${r[def.padre]}` : '#/';
     };
   }
+}
+
+/* ===================== Administración de usuarios ===================== */
+
+async function vistaAdmin() {
+  if (!esAdmin()) { location.hash = '#/'; return; }
+  cabecera('Usuarios autorizados', 'Administración', '#/ajustes');
+  $('#app').innerHTML = `<div class="panel">
+      <h3 class="sub">Agregar usuario</h3>
+      <form id="fUsr" class="campos">
+        <label class="campo"><span class="lbl">Correo @${esc(CONFIG.DOMINIO)} <b class="req">*</b></span><div class="ctrl"><input id="uEmail" type="email" required placeholder="nombre.apellido@${esc(CONFIG.DOMINIO)}"></div></label>
+        <label class="campo"><span class="lbl">Nombre</span><div class="ctrl"><input id="uNombre" placeholder="Se completa solo al ingresar si lo dejas vacío"></div></label>
+        <label class="campo"><span class="lbl">Rol</span><div class="ctrl"><select id="uRol">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === 'tecnico' ? 'selected' : ''}>${v}</option>`).join('')}</select></div></label>
+        <div class="campo"><button class="btn primario" type="submit">Autorizar</button></div>
+      </form>
+      <p class="nota"><b>Administrador:</b> ve y edita todo, gestiona usuarios. <b>Técnico:</b> crea sus levantamientos y los edita; ve los de otros en solo lectura. <b>Solo lectura:</b> ve todo, no crea; puede editar solo donde lo agreguen como colaborador.</p>
+    </div>
+    <div id="listaUsr"><p class="vacio">Cargando…</p></div>`;
+  const pintar = (r) => {
+    const orden = { PENDIENTE: 0, SI: 1, NO: 2 };
+    const lista = r.usuarios.sort((a, b) => orden[a.activo] - orden[b.activo] || a.nombre.localeCompare(b.nombre));
+    $('#listaUsr').innerHTML = `<h3 class="seccion">Usuarios <span>${lista.length}</span></h3>` + lista.map((u) => {
+      const sa = u.email === r.superAdmin;
+      return `<div class="panel usr ${u.activo === 'PENDIENTE' ? 'pendiente' : ''} ${u.activo === 'NO' ? 'inactivo' : ''}" data-email="${esc(u.email)}">
+        <div class="t1">${esc(u.nombre)} ${u.activo === 'PENDIENTE' ? '<span class="rol r-pend">Solicita acceso</span>' : ''}${sa ? '<span class="rol r-admin">Admin principal</span>' : ''}</div>
+        <div class="t2">${esc(u.email)}</div>
+        <div class="fila-add">
+          <div class="ctrl"><select data-f="rol" ${sa ? 'disabled' : ''}>${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === u.rol ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+          <div class="ctrl"><select data-f="activo" ${sa ? 'disabled' : ''}>
+            <option value="SI" ${u.activo === 'SI' ? 'selected' : ''}>✅ Puede entrar</option>
+            <option value="NO" ${u.activo === 'NO' ? 'selected' : ''}>⛔ Bloqueado</option>
+            ${u.activo === 'PENDIENTE' ? '<option value="PENDIENTE" selected>⏳ Pendiente</option>' : ''}
+          </select></div>
+        </div></div>`;
+    }).join('');
+    $$('.usr').forEach((row) => {
+      $$('select', row).forEach((sel) => {
+        sel.onchange = async () => {
+          const datos = { email: row.dataset.email, rol: $('[data-f="rol"]', row).value, activo: $('[data-f="activo"]', row).value };
+          try { pintar(await api('guardarUsuario', { usuario: datos })); toast('Usuario actualizado ✓'); }
+          catch (e) { toast(e.message, 4000); }
+        };
+      });
+    });
+  };
+  $('#fUsr').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const email = $('#uEmail').value.trim().toLowerCase();
+    if (!email.endsWith('@' + CONFIG.DOMINIO)) { toast('El correo debe ser @' + CONFIG.DOMINIO); return; }
+    try {
+      pintar(await api('guardarUsuario', { usuario: { email, nombre: $('#uNombre').value.trim(), rol: $('#uRol').value, activo: 'SI' } }));
+      ev.target.reset();
+      toast('Usuario autorizado ✓');
+    } catch (e) { toast(e.message, 4000); }
+  };
+  if (!navigator.onLine) { $('#listaUsr').innerHTML = '<p class="vacio">Necesitas señal para administrar usuarios.</p>'; return; }
+  try { pintar(await api('usuarios')); } catch (e) { $('#listaUsr').innerHTML = `<p class="vacio">${esc(e.message)}</p>`; }
 }
 
 async function vistaAjustes() {
   cabecera('Ajustes', S.usuario.nombre, '#/');
   const pend = await contarPendientes();
+  let espacio = '';
+  if (navigator.storage && navigator.storage.estimate) {
+    try { const e = await navigator.storage.estimate(); espacio = `${mb(e.usage)} usados`; } catch (e) { }
+  }
   $('#app').innerHTML = `<div class="panel">
-    <div><b>Técnico:</b> ${esc(S.usuario.nombre)}</div>
+    <div><b>Usuario:</b> ${esc(S.usuario.nombre)}</div>
     <div><b>Cuenta:</b> ${esc(S.usuario.email || '')}</div>
+    <div><b>Rol:</b> ${esc(ROLES[S.usuario.rol] || S.usuario.rol || '—')}</div>
     <div><b>Última sincronización:</b> ${S.ultimaSync ? fecha(S.ultimaSync) : 'nunca'}</div>
     <div><b>Cambios pendientes:</b> ${pend}</div>
     <div><b>Tipos de equipo cargados:</b> ${tiposDisponibles().length}</div>
+    ${espacio ? `<div><b>Espacio en el teléfono:</b> ${espacio}</div>` : ''}
     <div class="nota">Versión ${esc(CONFIG.VERSION)}</div>
     <div class="acciones col">
+      ${esAdmin() ? '<a class="btn primario" href="#/admin">👥 Administrar usuarios</a>' : ''}
       <button class="btn primario" id="aSync">Sincronizar ahora</button>
       <button class="btn" id="aFull">Descargar todo de nuevo</button>
+      <button class="btn" id="aLiberar">Liberar espacio (fotos y videos ya subidos)</button>
       <button class="btn peligro" id="aSalir">Cerrar sesión</button>
     </div></div>`;
   $('#aSync').onclick = () => sincronizar();
   $('#aFull').onclick = () => sincronizar({ completa: true });
+  $('#aLiberar').onclick = async () => {
+    if (!confirm('Se borran de este teléfono las fotos y videos que ya están en Drive (se vuelven a descargar cuando los abras). ¿Continuar?')) return;
+    const fotos = Object.fromEntries((await DB.all('fotos')).map((f) => [f.id, f]));
+    let n = 0;
+    for (const b of await DB.all('blobs')) {
+      const f = fotos[b.id];
+      if (!f || (f.driveId && !f._pending)) { await DB.del('blobs', b.id); n++; }
+    }
+    toast(`${n} archivo(s) liberados ✓`);
+    vistaAjustes();
+  };
   $('#aSalir').onclick = async () => {
     const n = await contarPendientes();
     if (n && !confirm(`Hay ${n} cambio(s) sin subir que se PERDERÁN. ¿Cerrar sesión igual?`)) return;
@@ -797,6 +1223,7 @@ async function vistaAjustes() {
 
 async function render() {
   window.scrollTo(0, 0);
+  liberarURLs();
   const [, r, a, b] = (location.hash || '#/').split('/');
   if (!S.usuario || r === 'login') return vistaLogin();
   try {
@@ -808,6 +1235,8 @@ async function render() {
       case 'foto': return await vistaFoto(a);
       case 'form': return await vistaForm(a, b);
       case 'nuevo': return await vistaForm(a, null, b);
+      case 'reporte': return await vistaReporte(a);
+      case 'admin': return await vistaAdmin();
       case 'ajustes': return await vistaAjustes();
       default: return await vistaInicio();
     }
@@ -830,7 +1259,9 @@ async function arrancar() {
   S.apiUrl = urlDeConfig() || (await DB.meta('apiUrl')) || '';
   S.usuario = await DB.meta('usuario');
   if (S.usuario && !S.usuario.sesion) S.usuario = null; // datos de una versión anterior
+  if (S.usuario) { S.usuario.email = String(S.usuario.email || '').toLowerCase(); S.usuario.rol = S.usuario.rol || 'tecnico'; }
   S.plantillas = (await DB.meta('plantillas')) || [];
+  S.usuarios = (await DB.meta('usuarios')) || [];
   S.ultimaSync = (await DB.meta('ultimaSync')) || 0;
   $('#btnSync').onclick = () => sincronizar();
   $('#btnAjustes').onclick = () => { location.hash = '#/ajustes'; };
@@ -840,7 +1271,9 @@ async function arrancar() {
   estadoRed();
   if (S.usuario) {
     iniciarSesion();
-    sincronizar({ silencioso: true });
+    // La primera vez con v2 se descarga todo de nuevo para traer responsables y colaboradores
+    const v2 = await DB.meta('migradoV2');
+    sincronizar({ silencioso: true, completa: !v2 }).then((ok) => { if (ok) DB.setMeta('migradoV2', true); });
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   render();
