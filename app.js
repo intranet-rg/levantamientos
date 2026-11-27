@@ -32,7 +32,7 @@ const ROLES = { admin: 'Administrador', tecnico: 'Técnico (crea levantamientos)
 const MAX_VIDEO_MB = 300;
 const CHUNK = 2 * 1024 * 1024; // 2 MB por parte (múltiplo de 256 KB, requisito de Drive)
 
-const S = { usuario: null, apiUrl: '', plantillas: [], usuarios: [], ultimaSync: 0, sincronizando: false,
+const S = { cfg: { horasEdicion: 48 }, solicitudesPend: 0, usuario: null, apiUrl: '', plantillas: [], usuarios: [], ultimaSync: 0, sincronizando: false,
   etiqueta: { equipo: 'Placa', lugar: 'General' } };
 
 /* ===================== Utilidades ===================== */
@@ -102,11 +102,38 @@ function esDuenoSitio(s) {
   if (!s || !S.usuario) return false;
   return s.dueno ? String(s.dueno).toLowerCase() === S.usuario.email : s.creadoPor === S.usuario.nombre;
 }
+const esMiembro = (s) => !!s && !!S.usuario && (esDuenoSitio(s) || listaCorreos(s.colaboradores).includes(S.usuario.email));
+// Plazo de edición: HORAS_EDICION desde que se creó el levantamiento, o hasta donde diga el permiso que dio el admin
+function permisoHasta(s) {
+  try { return Number(JSON.parse(s.permisos || '{}')[S.usuario.email]) || 0; } catch (e) { return 0; }
+}
+function ventana(s) {
+  if (esAdmin()) return { abierto: true, tipo: 'admin' };
+  const creado = Date.parse(s.creadoEn || '');
+  const limite = isNaN(creado) ? Infinity : creado + (S.cfg.horasEdicion || 48) * 3600000;
+  const p = permisoHasta(s), ahora = Date.now();
+  if (ahora <= limite) return { abierto: true, tipo: 'plazo', hasta: Math.max(limite, p) };
+  if (ahora <= p) return { abierto: true, tipo: 'permiso', hasta: p };
+  return { abierto: false, tipo: 'cerrado' };
+}
 function puedeEditarSitio(s) {
   if (!s || !S.usuario) return false;
-  return esAdmin() || esDuenoSitio(s) || listaCorreos(s.colaboradores).includes(S.usuario.email);
+  return esAdmin() || (esMiembro(s) && ventana(s).abierto);
 }
-const gestionaSitio = (s) => esAdmin() || esDuenoSitio(s);
+const gestionaSitio = (s) => esAdmin() || (esDuenoSitio(s) && ventana(s).abierto);
+function quedan(ms) {
+  const h = Math.max(0, (ms - Date.now()) / 3600000);
+  return h >= 48 ? `${Math.floor(h / 24)} días` : h >= 1 ? `${Math.floor(h)} h` : `${Math.max(1, Math.round(h * 60))} min`;
+}
+async function solicitarPermiso(sitioId) {
+  if (!navigator.onLine) return toast('Necesitas señal para pedir permiso');
+  const motivo = prompt('¿Qué necesitas modificar? (el administrador verá este mensaje)');
+  if (motivo === null) return;
+  try {
+    const r = await api('solicitarPermiso', { sitioId, motivo });
+    toast(r.repetida ? 'Ya tienes una solicitud pendiente para este levantamiento' : 'Solicitud enviada al administrador ✓', 4000);
+  } catch (e) { toast(e.message, 5000); }
+}
 
 async function sitioIdDe(ent, rec) {
   if (!rec) return null;
@@ -127,6 +154,7 @@ function nombreDe(email) {
   return u ? u.nombre : String(email).split('@')[0];
 }
 function etiquetaRol(s) {
+  if (esMiembro(s) && !esAdmin() && !ventana(s).abierto) return '<span class="rol r-lect">🔒 Cerrado</span>';
   if (esDuenoSitio(s)) return '<span class="rol r-dueno">Responsable</span>';
   if (listaCorreos(s.colaboradores).includes(S.usuario.email)) return '<span class="rol r-colab">Colaborador</span>';
   if (esAdmin()) return '<span class="rol r-admin">Admin</span>';
@@ -235,13 +263,16 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
     // 4) Cambios rechazados por el servidor (sin permiso o alguien editó después): queda la versión del servidor
     let sinPermiso = 0;
     for (const x of res.rechazados || []) {
-      if (x.motivo === 'permiso') sinPermiso++;
+      if (x.motivo === 'permiso' || x.motivo === 'cerrado') sinPermiso++;
+      if (x.motivo === 'cerrado') S.huboCerrado = true;
       if (x.rec) await DB.put(x.ent, { ...x.rec, _dirty: false, _pending: false });
       else { await DB.del(x.ent, x.id); if (x.ent === 'fotos') await DB.del('blobs', x.id); }
     }
 
     if (res.yo) { Object.assign(S.usuario, res.yo); await DB.setMeta('usuario', S.usuario); }
     if (res.usuarios) { S.usuarios = res.usuarios; await DB.setMeta('usuarios', S.usuarios); }
+    if (res.config) { S.cfg = res.config; await DB.setMeta('cfg', S.cfg); }
+    S.solicitudesPend = res.solicitudesPend || 0;
     S.plantillas = res.plantillas || S.plantillas;
     await DB.setMeta('plantillas', S.plantillas);
     S.ultimaSync = res.ahora;
@@ -269,7 +300,9 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
 
     if (!silencioso || sinPermiso || fallidas) {
       let msg = 'Sincronizado ✓' + (subidas ? ` · ${subidas} archivo(s) subidos` : '');
-      if (sinPermiso) msg += ` · ${sinPermiso} cambio(s) no guardados: ese levantamiento es de otra persona`;
+      if (sinPermiso) msg += S.huboCerrado ? ` · ${sinPermiso} cambio(s) no guardados: el levantamiento está cerrado (pide permiso al administrador)`
+        : ` · ${sinPermiso} cambio(s) no guardados: ese levantamiento es de otra persona`;
+      S.huboCerrado = false;
       if (fallidas) msg += ` · ${fallidas} archivo(s) pendientes (${ultimoError})`;
       toast(msg, sinPermiso || fallidas ? 6000 : 2500);
     }
@@ -736,6 +769,16 @@ function tarjeta(href, titulo, sub, derecha = '', extra = '') {
     <div class="der">${derecha}<svg viewBox="0 0 24 24" class="flecha"><path d="M9 5l7 7-7 7"/></svg></div></a>`;
 }
 
+function avisoSitio(sitio) {
+  if (!sitio || esAdmin()) return '';
+  if (esMiembro(sitio)) {
+    const v = ventana(sitio);
+    if (v.abierto) return `<div class="aviso-plazo">✏️ Puedes modificar este levantamiento hasta el ${fecha(v.hasta)} (quedan ${quedan(v.hasta)})${v.tipo === 'permiso' ? ' · permiso del administrador' : ''}.</div>`;
+    return `<div class="aviso-cerrado">🔒 Levantamiento cerrado: pasaron más de ${S.cfg.horasEdicion || 48} h desde que se creó. Para modificarlo necesitas permiso del administrador.
+      <button class="btn chico" onclick="solicitarPermiso('${sitio.id}')">Solicitar permiso de edición</button></div>`;
+  }
+  return avisoLectura(sitio);
+}
 function avisoLectura(sitio) {
   return `<div class="aviso-lectura">Solo lectura · Responsable: ${esc(nombreDe(sitio?.dueno) || sitio?.creadoPor || '—')}. Pídele que te agregue como colaborador para editar.</div>`;
 }
@@ -824,13 +867,14 @@ async function vistaInicio() {
     if (a) nEq[a.sitioId] = (nEq[a.sitioId] || 0) + 1;
   });
   const lista = sitios.filter(vivo).sort((a, b) => (a.cliente + a.nombre).localeCompare(b.cliente + b.nombre));
-  const mios = lista.filter((s) => puedeEditarSitio(s) && !(esAdmin() && !esDuenoSitio(s) && !listaCorreos(s.colaboradores).includes(S.usuario.email)));
+  const mios = lista.filter(esMiembro);
   const otros = lista.filter((s) => !mios.includes(s));
   const tarjetaSitio = (s) => tarjeta(`#/sitio/${s.id}`, `${esc(s.nombre)} ${etiquetaRol(s)}`, esc(s.cliente) + (s.ubicacion ? ' · ' + esc(s.ubicacion) : ''),
     `<span class="cnt">${nEq[s.id] || 0} eq.</span>`);
   $('#app').innerHTML = `
     <div class="buscar"><input id="q" type="search" placeholder="Buscar equipo por tag, marca, modelo o serie…"></div>
     <div id="resultados"></div>
+    ${esAdmin() && S.solicitudesPend ? `<a class="aviso-cerrado enlace-aviso" href="#/admin">🔔 ${S.solicitudesPend} solicitud(es) de permiso de edición pendientes</a>` : ''}
     <div id="listaSitios">
       <h3 class="seccion">Mis levantamientos <span>${mios.length}</span></h3>
       ${mios.length ? mios.map(tarjetaSitio).join('') : `<p class="vacio">${puedeCrearSitio() ? 'Aún no tienes levantamientos. Crea el primero.' : 'No tienes levantamientos asignados.'}</p>`}
@@ -893,6 +937,48 @@ function activarEquipoTrabajo(sitio) {
   };
 }
 
+const DURACIONES = [[2, '2 horas'], [8, '8 horas'], [24, '24 horas'], [48, '48 horas'], [168, '7 días']];
+const selDuracion = (attr = '') => `<select ${attr}>${DURACIONES.map(([h, t]) => `<option value="${h}" ${h === 24 ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
+
+function panelPermisos(sitio) {
+  const miembros = [sitio.dueno, ...listaCorreos(sitio.colaboradores)].filter(Boolean);
+  const creado = Date.parse(sitio.creadoEn || '');
+  const limite = creado + (S.cfg.horasEdicion || 48) * 3600000;
+  let perm = {};
+  try { perm = JSON.parse(sitio.permisos || '{}'); } catch (e) { }
+  return `<div class="panel">
+    <h3 class="sub">🔒 Permisos de edición</h3>
+    <p class="nota">${Date.now() <= limite ? `Abierto para su equipo hasta el ${fecha(limite)} (quedan ${quedan(limite)}).` : `Cerrado desde el ${fecha(limite)}: el equipo solo puede verlo. Dale permiso por un tiempo a quien necesite modificarlo.`}</p>
+    ${miembros.map((m) => {
+      const hasta = Number(perm[m]) || 0;
+      return `<div class="permiso-fila" data-email="${esc(m)}"><div><b>${esc(nombreDe(m))}</b> <span class="nota-mini">${m === sitio.dueno ? 'responsable' : 'colaborador'}</span><br>
+        <span class="nota-mini">${hasta > Date.now() ? `✅ Con permiso hasta ${fecha(hasta)}` : 'Sin permiso extra'}</span></div>
+        <div class="fila-add"><div class="ctrl">${selDuracion('data-horas')}</div><button class="btn" data-dar>Dar permiso</button>
+        ${hasta > Date.now() ? '<button class="btn peligro" data-quitar-perm>Quitar</button>' : ''}</div></div>`;
+    }).join('')}
+  </div>`;
+}
+
+async function darPermiso(sitioId, email, horas) {
+  if (!navigator.onLine) return toast('Necesitas señal para dar permisos');
+  try {
+    const r = await api('darPermiso', { sitioId, email, horas });
+    const local = await DB.get('sitios', sitioId);
+    if (local) { local.permisos = r.sitio.permisos; await DB.put('sitios', local); }
+    toast(horas ? `Permiso dado por ${horas} h ✓` : 'Permiso quitado ✓');
+    return true;
+  } catch (e) { toast(e.message, 5000); return false; }
+}
+
+function activarPermisos(sitio) {
+  $$('.permiso-fila').forEach((f) => {
+    const email = f.dataset.email;
+    $('[data-dar]', f).onclick = async () => { if (await darPermiso(sitio.id, email, Number($('[data-horas]', f).value))) render(); };
+    const q = $('[data-quitar-perm]', f);
+    if (q) q.onclick = async () => { if (await darPermiso(sitio.id, email, 0)) render(); };
+  });
+}
+
 async function vistaSitio(id) {
   const sitio = await DB.get('sitios', id);
   if (!vivo(sitio)) { location.hash = '#/'; return; }
@@ -901,7 +987,7 @@ async function vistaSitio(id) {
   const areas = (await hijos('areas', 'sitioId', id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
   const sistemas = (await DB.all('sistemas')).filter(vivo);
   $('#app').innerHTML = `
-    ${ed ? '' : avisoLectura(sitio)}
+    ${avisoSitio(sitio)}
     <div class="panel info">
       ${sitio.ubicacion ? `<div><b>Ubicación:</b> ${esc(sitio.ubicacion)}</div>` : ''}
       ${sitio.contacto ? `<div><b>Contacto:</b> ${esc(sitio.contacto)}</div>` : ''}
@@ -912,6 +998,7 @@ async function vistaSitio(id) {
       </div>
     </div>
     ${panelEquipoTrabajo(sitio)}
+    ${esAdmin() ? panelPermisos(sitio) : ''}
     <div id="medios">${panelMedios('sitio', 'Registro general del sitio (fotos y videos)')}</div>
     <h3 class="seccion">Áreas <span>${areas.length}</span></h3>
     ${areas.length ? areas.map((a) => tarjeta(`#/area/${a.id}`, esc(a.nombre), esc(a.notas || ''),
@@ -919,6 +1006,7 @@ async function vistaSitio(id) {
     ${ed ? `<button class="fab" onclick="location.hash='#/nuevo/areas/${id}'">+ Nueva área</button>` : ''}`;
   if (!ed) bloquear($('#medios'));
   activarEquipoTrabajo(sitio);
+  if (esAdmin()) activarPermisos(sitio);
   activarMedios('sitio', id);
 }
 
@@ -930,7 +1018,7 @@ async function vistaArea(id) {
   const sistemas = (await hijos('sistemas', 'areaId', id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
   const equipos = (await DB.all('equipos')).filter(vivo);
   $('#app').innerHTML = `
-    ${ed ? '' : avisoLectura(sitio)}
+    ${avisoSitio(sitio)}
     ${area.notas || ed ? `<div class="panel info">${area.notas ? `<div class="notas">${esc(area.notas)}</div>` : ''}
       ${ed ? `<a class="btn chico" href="#/form/areas/${id}">Editar área</a>` : ''}</div>` : ''}
     <div id="medios">${panelMedios('area', 'Fotos y videos del área')}</div>
@@ -961,7 +1049,7 @@ async function vistaSistema(id) {
   const resumen = plantilla('_sistema').filter((p) => d[p.campo]).slice(0, 4)
     .map((p) => `<div><b>${esc(p.etiqueta)}:</b> ${esc(d[p.campo])} ${esc(p.unidad)}</div>`).join('');
   $('#app').innerHTML = `
-    ${ed ? '' : avisoLectura(sitio)}
+    ${avisoSitio(sitio)}
     <div class="panel info">${resumen || '<div class="nota">Sin datos de aplicación todavía.</div>'}
       <a class="btn chico" href="#/form/sistemas/${id}">${ed ? 'Editar sistema / aplicación' : 'Ver datos del sistema'}</a></div>
     <div id="medios">${panelMedios('sistema', 'Fotos y videos del sistema')}</div>
@@ -1091,7 +1179,7 @@ async function vistaEquipo(id) {
   e.datos = e.datos || {};
   const otros = otrosDatos(e.tipo, e.datos);
   $('#app').innerHTML = `
-    ${ed ? '' : avisoLectura(sitio)}
+    ${avisoSitio(sitio)}
     <form id="fEq" class="formulario" autocomplete="off" onsubmit="return false">
       <div class="guardado" id="guardado">Guardado en el equipo ✓</div>
       ${panelMedios('equipo')}
@@ -1293,7 +1381,26 @@ async function vistaAdmin() {
       </form>
       <p class="nota"><b>Administrador:</b> ve y edita todo, gestiona usuarios. <b>Técnico:</b> crea sus levantamientos y los edita; ve los de otros en solo lectura. <b>Solo lectura:</b> ve todo, no crea; puede editar solo donde lo agreguen como colaborador.<br>Solo entran los correos de esta lista con "Puede entrar". Cualquier otro correo, aunque sea @${esc(CONFIG.DOMINIO)}, no puede ingresar.</p>
     </div>
+    <div id="listaSol"></div>
     <div id="listaUsr"><p class="vacio">Cargando…</p></div>`;
+  const pintarSol = (r) => {
+    S.solicitudesPend = r.solicitudes.length;
+    $('#listaSol').innerHTML = r.solicitudes.length ? `<h3 class="seccion">Solicitudes de permiso de edición <span>${r.solicitudes.length}</span></h3>` +
+      r.solicitudes.map((o) => `<div class="panel usr pendiente" data-id="${esc(o.id)}" data-email="${esc(o.email)}" data-sitio="${esc(o.sitioId)}">
+        <div class="t1">${esc(o.nombre)} <span class="rol r-pend">Pide editar</span></div>
+        <div class="t2">${esc(o.sitio)} · ${fecha(o.fecha)}</div>
+        ${o.motivo ? `<div class="notas">“${esc(o.motivo)}”</div>` : ''}
+        <div class="fila-add"><div class="ctrl">${selDuracion('data-horas')}</div>
+          <button class="btn primario" data-aprobar>Aprobar</button><button class="btn peligro" data-rechazar>Rechazar</button></div></div>`).join('') : '';
+    $$('#listaSol .usr').forEach((row) => {
+      $('[data-aprobar]', row).onclick = async () => {
+        if (await darPermiso(row.dataset.sitio, row.dataset.email, Number($('[data-horas]', row).value))) pintarSol(await api('solicitudes'));
+      };
+      $('[data-rechazar]', row).onclick = async () => {
+        try { pintarSol(await api('rechazarSolicitud', { id: row.dataset.id })); toast('Solicitud rechazada'); } catch (e) { toast(e.message, 4000); }
+      };
+    });
+  };
   const pintar = (r) => {
     const orden = { PENDIENTE: 0, SI: 1, NO: 2 };
     const lista = r.usuarios.sort((a, b) => orden[a.activo] - orden[b.activo] || a.nombre.localeCompare(b.nombre));
@@ -1367,7 +1474,48 @@ async function vistaAdmin() {
     } catch (e) { toast(e.message, 4000); }
   };
   if (!navigator.onLine) { $('#listaUsr').innerHTML = '<p class="vacio">Necesitas señal para administrar usuarios.</p>'; return; }
-  try { pintar(await api('usuarios')); } catch (e) { $('#listaUsr').innerHTML = `<p class="vacio">${esc(e.message)}</p>`; }
+  try { pintar(await api('usuarios')); pintarSol(await api('solicitudes')); } catch (e) { $('#listaUsr').innerHTML = `<p class="vacio">${esc(e.message)}</p>`; }
+}
+
+// Papelera: lo eliminado nunca se borra del servidor; el administrador lo puede restaurar
+async function vistaPapelera() {
+  if (!esAdmin()) { location.hash = '#/'; return; }
+  cabecera('Papelera', 'Restaurar lo eliminado', '#/ajustes');
+  const T = {};
+  for (const e of ['sitios', 'areas', 'sistemas', 'equipos', 'fotos']) T[e] = Object.fromEntries((await DB.all(e)).map((r) => [r.id, r]));
+  const nombre = (ent, r) => (ent === 'equipos' ? `${r.tag} · ${infoTipo(r.tipo).nombre}` : ent === 'fotos' ? `${esVideo(r) ? 'Video' : 'Foto'} · ${r.etiqueta}` : ent === 'sitios' ? `${r.cliente} - ${r.nombre}` : r.nombre);
+  const ruta = async (ent, r) => {
+    const sid = await sitioIdDe(ent, r); const si = T.sitios[sid];
+    return si ? `${si.cliente} - ${si.nombre}` : '';
+  };
+  const ICON = { sitios: '📍 Sitio', areas: '▸ Área', sistemas: '▸ Sistema', equipos: '⚙️ Equipo', fotos: '🖼' };
+  const items = [];
+  for (const ent of Object.keys(T)) for (const r of Object.values(T[ent])) if (r.eliminado) items.push({ ent, r, donde: ent === 'sitios' ? '' : await ruta(ent, r) });
+  items.sort((a, b) => String(b.r.actualizadoEn).localeCompare(String(a.r.actualizadoEn)));
+  $('#app').innerHTML = `<p class="nota">Nada de lo que se elimina en la app se pierde: queda aquí (y los archivos en la carpeta "_Eliminados" de Drive). Al restaurar algo, también se restaura lo que lo contiene.</p>
+    ${items.length ? items.slice(0, 300).map((x) => `<div class="panel usr">
+      <div class="t1">${ICON[x.ent]} ${esc(nombre(x.ent, x.r))}</div>
+      <div class="t2">${esc(x.donde)}${x.donde ? ' · ' : ''}eliminado por ${esc(x.r.actualizadoPor || '—')} el ${fecha(x.r.actualizadoEn)}</div>
+      <div class="fila-add"><button class="btn primario" data-rest="${x.ent}|${x.r.id}">↩ Restaurar</button></div></div>`).join('')
+      : '<p class="vacio">La papelera está vacía.</p>'}`;
+  $$('[data-rest]').forEach((b) => {
+    b.onclick = async () => {
+      let [ent, id] = b.dataset.rest.split('|');
+      let r = await DB.get(ent, id);
+      const PADRE = { areas: ['sitios', 'sitioId'], sistemas: ['areas', 'areaId'], equipos: ['sistemas', 'sistemaId'] };
+      // restaura también los contenedores eliminados
+      while (r) {
+        if (r.eliminado) { r.eliminado = false; await guardar(ent, r); }
+        if (ent === 'fotos') { ent = ENT_NIVEL[nivelDe(r)]; r = await DB.get(ent, padreDe(r)); continue; }
+        if (!PADRE[ent]) break;
+        const [pe, campo] = PADRE[ent];
+        r = await DB.get(pe, r[campo]); ent = pe;
+      }
+      toast('Restaurado ✓ (se aplica al sincronizar)');
+      sincronizar({ silencioso: true });
+      vistaPapelera();
+    };
+  });
 }
 
 async function vistaAjustes() {
@@ -1387,7 +1535,8 @@ async function vistaAjustes() {
     ${espacio ? `<div><b>Espacio en el teléfono:</b> ${espacio}</div>` : ''}
     <div class="nota">Versión ${esc(CONFIG.VERSION)}</div>
     <div class="acciones col">
-      ${esAdmin() ? '<a class="btn primario" href="#/admin">👥 Administrar usuarios</a>' : ''}
+      ${esAdmin() ? `<a class="btn primario" href="#/admin">👥 Usuarios y permisos${S.solicitudesPend ? ` (${S.solicitudesPend} pendientes)` : ''}</a>
+        <a class="btn" href="#/papelera">🗑 Papelera (restaurar lo eliminado)</a>` : ''}
       <button class="btn primario" id="aSync">Sincronizar ahora</button>
       <button class="btn" id="aFull">Descargar todo de nuevo</button>
       <button class="btn" id="aLiberar">Liberar espacio (fotos y videos ya subidos)</button>
@@ -1437,6 +1586,7 @@ async function render() {
       case 'nuevo': return await vistaForm(a, null, b);
       case 'reporte': return await vistaReporte(a);
       case 'admin': return await vistaAdmin();
+      case 'papelera': return await vistaPapelera();
       case 'ajustes': return await vistaAjustes();
       default: return await vistaInicio();
     }
@@ -1462,6 +1612,7 @@ async function arrancar() {
   if (S.usuario) { S.usuario.email = String(S.usuario.email || '').toLowerCase(); S.usuario.rol = S.usuario.rol || 'tecnico'; }
   S.plantillas = (await DB.meta('plantillas')) || [];
   S.usuarios = (await DB.meta('usuarios')) || [];
+  S.cfg = (await DB.meta('cfg')) || { horasEdicion: 48 };
   S.ultimaSync = (await DB.meta('ultimaSync')) || 0;
   $('#btnSync').onclick = () => sincronizar();
   $('#btnAjustes').onclick = () => { location.hash = '#/ajustes'; };

@@ -164,3 +164,12 @@ main { max-width: 760px; margin: 0 auto; padding: 12px; }
 .foto.sel { outline: 4px solid var(--acento); outline-offset: -4px; }
 .foto.sel .chk { background: var(--acento); color: #111; }
 .opcion.n1 { margin-left: 10px; width: calc(100% - 10px); } .opcion.n2 { margin-left: 22px; width: calc(100% - 22px); font-size: 15px; } .opcion.n3 { margin-left: 34px; width: calc(100% - 34px); font-size: 15px; }
+.resultado .btn.ancho { margin-top: 10px; }
+.enlace { margin-top: 10px; }
+.enlace .acciones { margin: 8px 0 0; }
+
+.aviso-plazo { background: #dcfce7; color: #14532d; border-radius: var(--radio); padding: 10px 12px; font-size: 14px; font-weight: 600; margin-bottom: 12px; }
+.aviso-cerrado { display: block; background: #fef3c7; color: #78350f; border-radius: var(--radio); padding: 10px 12px; font-size: 14px; font-weight: 600; margin-bottom: 12px; text-decoration: none; }
+.aviso-cerrado .btn { display: flex; margin-top: 8px; }
+.permiso-fila { border-top: 1px solid var(--borde); padding: 10px 0 4px; }
+.permiso-fila .fila-add .btn { margin-top: 0; }
