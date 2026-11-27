@@ -348,12 +348,63 @@ function comprimir(file, max = 1920, calidad = 0.8) {
   });
 }
 
+/* ---- Fecha y hora en que se tomó la foto/video ---- */
+// 1) EXIF de la cámara (DateTimeOriginal)  2) fecha del archivo  3) momento en que se cargó en la app
+async function leerFechaExif(file) {
+  try {
+    const v = new DataView(await file.slice(0, 256 * 1024).arrayBuffer());
+    if (v.getUint16(0) !== 0xFFD8) return null;
+    let o = 2;
+    while (o + 4 < v.byteLength) {
+      const marca = v.getUint16(o), largo = v.getUint16(o + 2);
+      if (marca === 0xFFE1 && v.getUint32(o + 4) === 0x45786966) { // "Exif"
+        const t = o + 10, le = v.getUint16(t) === 0x4949;
+        const u16 = (x) => v.getUint16(x, le), u32 = (x) => v.getUint32(x, le);
+        const texto = (x, n) => { let r = ''; for (let i = 0; i < n; i++) { const c = v.getUint8(x + i); if (!c) break; r += String.fromCharCode(c); } return r; };
+        const leerIFD = (ifd) => {
+          const out = {}; const n = u16(t + ifd);
+          for (let i = 0; i < n; i++) {
+            const e = t + ifd + 2 + i * 12, tag = u16(e), cnt = u32(e + 4);
+            if (tag === 0x8769) out.exif = u32(e + 8);
+            if ([0x0132, 0x9003, 0x9004, 0x9011].includes(tag)) out[tag] = texto(cnt > 4 ? t + u32(e + 8) : e + 8, cnt);
+          }
+          return out;
+        };
+        const ifd0 = leerIFD(u32(t + 4));
+        const ex = ifd0.exif ? leerIFD(ifd0.exif) : {};
+        const f = ex[0x9003] || ex[0x9004] || ifd0[0x0132];
+        const m = f && f.match(/^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+        if (!m || m[1] === '0000') return null;
+        const off = ex[0x9011];
+        const d = off && /^[+-]\d{2}:\d{2}$/.test(off)
+          ? new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${off}`)
+          : new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]); // hora local del teléfono
+        return isNaN(d) ? null : d.toISOString();
+      }
+      if ((marca & 0xFF00) !== 0xFF00) break;
+      o += 2 + largo;
+    }
+  } catch (e) { /* sin EXIF */ }
+  return null;
+}
+async function fechaToma(file) {
+  const exif = /jpe?g/i.test(file.type || file.name) ? await leerFechaExif(file) : null;
+  if (exif) return { tomadaEn: exif, fechaOrigen: 'camara' };
+  const lm = Number(file.lastModified) || 0;
+  if (lm > Date.parse('2000-01-01') && lm <= Date.now() + 60000) return { tomadaEn: new Date(lm).toISOString(), fechaOrigen: 'archivo' };
+  return { tomadaEn: ahoraISO(), fechaOrigen: 'app' };
+}
+// Fecha a mostrar: la de la toma; para fotos antiguas (antes de v2.2), la fecha en que se cargó
+const fechaDeMedio = (f) => f.tomadaEn || f.creadoEn;
+const fechaHora = (iso) => (iso ? new Date(iso).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+const ORIGEN_FECHA = { camara: 'según la cámara', archivo: 'según el archivo', app: 'al cargarla en la app' };
+
 async function agregarMedios(nivel, padreId, archivos) {
   const etq = S.etiqueta[nivel === 'equipo' ? 'equipo' : 'lugar'];
   for (const file of archivos) {
     try {
       const base = { id: uid(), nivel, padreId, equipoId: nivel === 'equipo' ? padreId : '', etiqueta: etq, nota: '',
-        archivo: '', driveId: '', url: '', eliminado: false, _pending: true };
+        archivo: '', driveId: '', url: '', eliminado: false, _pending: true, ...(await fechaToma(file)) };
       if (String(file.type).startsWith('video/') || /\.(mp4|mov|3gp|webm|m4v)$/i.test(file.name || '')) {
         if (file.size > MAX_VIDEO_MB * 1048576) { toast(`Video muy grande (${mb(file.size)}). Máximo ${MAX_VIDEO_MB} MB: graba clips más cortos.`, 5000); continue; }
         const mime = file.type || 'video/mp4';
@@ -639,7 +690,7 @@ async function pintarMedios(nivel, padreId) {
     }
     html.push(`<a class="foto ${S.modoSel ? 'modo-sel' : ''} ${S.sel && S.sel.has(f.id) ? 'sel' : ''}" href="#/foto/${f.id}" data-id="${f.id}">${dentro}
       ${S.modoSel ? '<span class="chk">✓</span>' : `<button type="button" class="bajar1" data-bajar="${f.id}" aria-label="Descargar">⬇</button>`}
-      <span class="etq">${esVideo(f) ? '🎥 ' : ''}${esc(f.etiqueta)}</span>
+      <span class="etq">${esVideo(f) ? '🎥 ' : ''}${esc(f.etiqueta)}<small>${esc(fecha(fechaDeMedio(f)))}</small></span>
       ${f._pending ? '<span class="pend" title="Pendiente de subir"></span>' : ''}</a>`);
   }
   cont.innerHTML = html.join('');
@@ -1272,7 +1323,8 @@ async function vistaFoto(id) {
     <div class="panel" id="panelFoto">
       <label class="campo"><span class="lbl">Etiqueta</span><div class="ctrl"><select id="fEtq">${[...new Set([...lista, f.etiqueta])].map((x) => `<option ${x === f.etiqueta ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div></label>
       <label class="campo"><span class="lbl">Nota</span><div class="ctrl"><input id="fNota" value="${esc(f.nota)}" placeholder="Ej: medida de eje con pie de metro"></div></label>
-      <div class="nota">${f._pending ? 'Pendiente de subir a Drive' : (f.driveId ? 'Guardado en Drive' : '')} · ${esc(f.creadoPor || '')} · ${fecha(f.creadoEn)}${f.tamano ? ' · ' + mb(f.tamano) : ''}</div>
+      <div class="fecha-toma">📅 ${f.tomadaEn ? `Tomada el ${esc(fechaHora(f.tomadaEn))} <span class="nota-mini">(${ORIGEN_FECHA[f.fechaOrigen] || ''})</span>` : `Cargada el ${esc(fechaHora(f.creadoEn))} <span class="nota-mini">(foto anterior a la v2.2: no se guardó la hora de la cámara)</span>`}</div>
+      <div class="nota">${f._pending ? 'Pendiente de subir a Drive' : (f.driveId ? 'Guardado en Drive' : '')} · ${esc(f.creadoPor || '')} · cargada ${fecha(f.creadoEn)}${f.tamano ? ' · ' + mb(f.tamano) : ''}</div>
       <div class="acciones">
         <a class="btn primario" href="${volver}">Listo</a>
         <button class="btn" id="btnBajar1">⬇ Descargar</button>

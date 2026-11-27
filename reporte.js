@@ -45,6 +45,8 @@ async function datosInforme(sitioId, areaId) {
   d.nSis = A.reduce((n, a) => n + a.sistemas.length, 0);
   d.nEq = A.reduce((n, a) => n + a.sistemas.reduce((m, s) => m + s.equipos.length, 0), 0);
   d.nFotos = d.todos.filter((x) => !esVideo(x)).length;
+  const tomas = d.todos.map(fechaDeMedio).filter(Boolean).sort();
+  d.fotosDesde = tomas[0]; d.fotosHasta = tomas[tomas.length - 1];
   d.nVideos = d.todos.filter(esVideo).length;
   return d;
 }
@@ -60,7 +62,7 @@ async function paraPdf(src, maxPx) {
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  return { data: c.toDataURL('image/jpeg', 0.72), w: c.width, h: c.height };
+  return { data: c.toDataURL('image/jpeg', 0.62), w: c.width, h: c.height };
 }
 async function logoData() {
   try {
@@ -142,7 +144,7 @@ async function generarPDF(d, opc, prog) {
     if (fotos.length && opc.fotos) {
       const cols = opc.cols, gap = 4;
       const cw = (CW - gap * (cols - 1)) / cols, ch = cw * 0.75, capH = LH(7.2) * 2 + 1.5;
-      const maxPx = cols === 1 ? 1500 : cols === 2 ? 1000 : 750;
+      const maxPx = cols === 1 ? 1300 : cols === 2 ? 850 : 600;
       for (let i = 0; i < fotos.length; i += cols) {
         ensure(ch + capH + 2);
         for (let j = 0; j < cols && i + j < fotos.length; j++) {
@@ -163,7 +165,9 @@ async function generarPDF(d, opc, prog) {
           }
           if (!ok) { set(8, 'normal', C.suave); doc.text('Foto no disponible (sin señal)', x + cw / 2, y + ch / 2, { align: 'center', baseline: 'middle' }); }
           set(7.2, 'bold', C.texto);
-          doc.text(lineas([f.etiqueta, f.nota].filter(Boolean).join(' · '), cw).slice(0, 2), x, y + ch + 1.2, { baseline: 'top', lineHeightFactor: 1.2 });
+          doc.text(lineas([f.etiqueta, f.nota].filter(Boolean).join(' · '), cw)[0] || '', x, y + ch + 1.2, { baseline: 'top' });
+          set(7, 'normal', C.suave);
+          doc.text(tx((f.tomadaEn ? 'Tomada: ' : 'Cargada: ') + fechaHora(fechaDeMedio(f))), x, y + ch + 1.2 + LH(7.2), { baseline: 'top' });
         }
         y += ch + capH + 2.5;
       }
@@ -172,7 +176,7 @@ async function generarPDF(d, opc, prog) {
     }
     for (const f of videos) {
       ensure(LH(9) + 1.5);
-      const etq = `Video: ${f.etiqueta}${f.nota ? ' · ' + f.nota : ''}${f.tamano ? ' (' + mb(f.tamano) + ')' : ''}`;
+      const etq = `Video: ${f.etiqueta}${f.nota ? ' · ' + f.nota : ''} · ${f.tomadaEn ? 'grabado' : 'cargado'} ${fechaHora(fechaDeMedio(f))}${f.tamano ? ' (' + mb(f.tamano) + ')' : ''}`;
       if (f.url) {
         const t = tx(etq + '  -  Ver en Drive');
         set(9, 'normal', [29, 78, 216]); doc.text(t, M, y, { baseline: 'top' });
@@ -200,6 +204,7 @@ async function generarPDF(d, opc, prog) {
     ['Alcance del informe', areaSel ? `Solo área: ${areaSel.nombre}` : 'Levantamiento completo'],
     ['Responsable', `${nombreDe(s.dueno) || s.creadoPor || ''}${s.dueno ? ' (' + s.dueno + ')' : ''}`],
     ['Colaboradores', listaCorreos(s.colaboradores).map(nombreDe).join(', ')],
+    ['Fotos y videos tomados', d.fotosDesde ? `${fechaHora(d.fotosDesde)} al ${fechaHora(d.fotosHasta)}` : ''],
     ['Fecha del levantamiento', d.desde ? (fechaLarga(d.desde) + (fechaLarga(d.hasta) !== fechaLarga(d.desde) ? ' al ' + fechaLarga(d.hasta) : '')) : ''],
   ]);
   // Cifras
@@ -307,7 +312,9 @@ async function generarZIP(d, opc, prog, pdf) {
   let i = 0;
   const total = d.todos.length;
   async function agregar(carpeta, base, f) {
-    const nombre = limpiarN(`${base}_${f.etiqueta || (esVideo(f) ? 'Video' : 'Foto')}`);
+    const d = new Date(fechaDeMedio(f) || Date.now());
+    const sello = isNaN(d) ? '' : `_${d.getFullYear()}-${n2(d.getMonth() + 1)}-${n2(d.getDate())}_${n2(d.getHours())}${n2(d.getMinutes())}`;
+    const nombre = limpiarN(`${base}_${f.etiqueta || (esVideo(f) ? 'Video' : 'Foto')}${sello}`);
     const k = carpeta + '/' + nombre;
     cont[k] = (cont[k] || 0) + 1;
     const ruta = `${k}_${n2(cont[k])}${extDe(f)}`;
@@ -349,19 +356,64 @@ async function generarZIP(d, opc, prog, pdf) {
 
 /* ===================== Pantalla ===================== */
 
-function botonesArchivo(blob, nombre, titulo) {
-  const id = 'b' + Math.random().toString(36).slice(2, 8);
+// Sube el informe a Drive por partes y devuelve un enlace (solo cuentas de la empresa)
+async function subirArchivoDrive(blob, nombre, sitioId, prog) {
+  let r = await api('archivoInicio', { nombre, mime: blob.type || 'application/octet-stream', total: blob.size, sitioId }, 90000);
+  const clave = r.clave;
+  let inicio = 0;
+  for (;;) {
+    prog(Math.round((inicio / blob.size) * 100));
+    r = await api('archivoParte', { clave, inicio, base64: await aBase64(blob.slice(inicio, inicio + CHUNK)) }, 180000);
+    if (r.completo) return r;
+    inicio = r.recibido;
+  }
+}
+
+function botonesArchivo(blob, nombre, titulo, sitioId) {
+  const id = 'r' + Math.random().toString(36).slice(2, 8);
   const url = objURL(blob);
   setTimeout(() => {
-    const b = document.getElementById(id);
-    if (!b) return;
+    const caja = document.getElementById(id);
+    if (!caja) return;
     const file = new File([blob], nombre, { type: blob.type });
+    const bComp = $('[data-comp]', caja);
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      b.onclick = () => navigator.share({ files: [file], title: nombre }).catch(() => {});
-    } else b.remove();
+      bComp.onclick = async () => {
+        try { await navigator.share({ files: [file], title: nombre }); }
+        catch (e) {
+          if (e.name !== 'AbortError') toast(`Este equipo no pudo compartir el archivo (${mb(blob.size)}). Usa "Subir a Drive y copiar enlace".`, 7000);
+        }
+      };
+    } else bComp.remove();
+    const bDrive = $('[data-drive]', caja);
+    bDrive.onclick = async () => {
+      if (!navigator.onLine) return toast('Necesitas señal para subir a Drive');
+      bDrive.disabled = true;
+      try {
+        const r = await subirArchivoDrive(blob, nombre, sitioId, (pc) => { bDrive.textContent = `Subiendo a Drive ${pc}%…`; });
+        bDrive.remove();
+        const enl = $('.enlace', caja);
+        enl.hidden = false;
+        $('input', enl).value = r.url;
+        $('[data-abrir]', enl).href = r.url;
+        $('[data-copiar]', enl).onclick = async () => {
+          try { await navigator.clipboard.writeText(r.url); }
+          catch (e) { $('input', enl).select(); document.execCommand('copy'); }
+          toast('Enlace copiado ✓');
+        };
+        const bShare = $('[data-compenl]', enl);
+        if (navigator.share) bShare.onclick = () => navigator.share({ title: nombre, url: r.url }).catch(() => {}); else bShare.remove();
+      } catch (e) { bDrive.disabled = false; bDrive.textContent = '☁ Reintentar subir a Drive'; toast('No se pudo subir: ' + e.message, 5000); }
+    };
   });
-  return `<div class="panel resultado"><div class="t1">${esc(titulo)}</div><div class="t2">${esc(nombre)} · ${mb(blob.size)}</div>
-    <div class="acciones"><a class="btn primario" href="${url}" download="${esc(nombre)}">⬇ Descargar</a><button class="btn" id="${id}">Compartir…</button></div></div>`;
+  return `<div class="panel resultado" id="${id}"><div class="t1">${esc(titulo)}</div><div class="t2">${esc(nombre)} · ${mb(blob.size)}</div>
+    <div class="acciones"><a class="btn primario" href="${url}" download="${esc(nombre)}">⬇ Descargar</a><button class="btn" data-comp>Compartir…</button></div>
+    <button class="btn ancho" data-drive>☁ Subir a Drive y copiar enlace</button>
+    <div class="enlace" hidden>
+      <div class="ctrl"><input readonly onclick="this.select()"></div>
+      <p class="nota">Solo cuentas @${esc(CONFIG.DOMINIO)} pueden abrir este enlace.</p>
+      <div class="acciones"><button class="btn primario" data-copiar>📋 Copiar enlace</button><button class="btn" data-compenl>Compartir enlace…</button><a class="btn" data-abrir target="_blank" rel="noopener">Abrir</a></div>
+    </div></div>`;
 }
 
 async function vistaReporte(sitioId) {
@@ -406,7 +458,7 @@ async function vistaReporte(sitioId) {
       const d = await datosInforme(sitioId, $('#rArea').value);
       if (!(await avisoFaltantes(d))) return;
       const pdf = await generarPDF(d, opc(), prog);
-      $('#resultados').insertAdjacentHTML('afterbegin', botonesArchivo(pdf, nombreBase() + '.pdf', 'Informe PDF listo'));
+      $('#resultados').insertAdjacentHTML('afterbegin', botonesArchivo(pdf, nombreBase() + '.pdf', 'Informe PDF listo', sitioId));
       prog('Listo ✓');
     } catch (e) { console.error(e); prog('Error: ' + e.message); }
     finally { ocupado(false); }
@@ -418,7 +470,7 @@ async function vistaReporte(sitioId) {
       if (!(await avisoFaltantes(d))) return;
       const pdf = $('#zPdf').checked ? await generarPDF(d, opc(), prog) : null;
       const r = await generarZIP(d, opc(), prog, pdf);
-      $('#resultados').insertAdjacentHTML('afterbegin', botonesArchivo(r.blob, nombreBase() + '.zip', 'ZIP de fotos listo' + (r.faltan ? ` (${r.faltan} faltantes, ver FALTANTES.txt)` : '')));
+      $('#resultados').insertAdjacentHTML('afterbegin', botonesArchivo(r.blob, nombreBase() + '.zip', 'ZIP de fotos listo' + (r.faltan ? ` (${r.faltan} faltantes, ver FALTANTES.txt)` : ''), sitioId));
       prog('Listo ✓');
     } catch (e) { console.error(e); prog('Error: ' + e.message); }
     finally { ocupado(false); }
