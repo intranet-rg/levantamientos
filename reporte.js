@@ -194,15 +194,38 @@ async function generarPDF(d, opc, prog) {
   set(12, 'normal', [255, 255, 255]); doc.text(lineas(`${s.cliente} - ${s.nombre}`, W - xT - M).slice(0, 2), xT, 23, { baseline: 'top' });
   set(8.5, 'normal', [220, 228, 238]); doc.text(tx(`Generado el ${fechaLarga(new Date().toISOString())} por ${S.usuario.nombre}`), xT, 36, { baseline: 'top' });
   y = 54;
+  // Foto de portada
+  if (s.portadaId) {
+    const fp = await DB.get('fotos', s.portadaId);
+    let src = vivo(fp) ? await fotoLocal(fp) : null;
+    if (vivo(fp) && !src && navigator.onLine) src = await traerFoto(fp);
+    if (src) {
+      try {
+        const im = await paraPdf(src, 1600), hP = 78;
+        const r = Math.min(CW / im.w, hP / im.h), w = im.w * r, h = im.h * r;
+        doc.setFillColor(...C.gris); doc.rect(M, y, CW, hP, 'F');
+        doc.addImage(im.data, 'JPEG', M + (CW - w) / 2, y + (hP - h) / 2, w, h, undefined, 'FAST');
+        y += hP + 6;
+      } catch (e) { /* sin portada */ }
+    }
+  }
+  const ubic = ubicacionSitio(s, d.todos);
   const areaSel = d.areaId ? d.areas[0] : null;
   kv([
     ['Cliente / empresa', s.cliente], ['Sitio / faena / planta', s.nombre], ['Ubicación', s.ubicacion], ['Contacto en sitio', s.contacto],
+    ['Coordenadas GPS', ubic ? `${ubic.lat.toFixed(5)}, ${ubic.lng.toFixed(5)} (${ubic.fuente === 'manual' ? 'fijadas en terreno' : 'según GPS de ' + ubic.n + ' foto(s)'})` : ''],
     ['Alcance del informe', areaSel ? `Solo área: ${areaSel.nombre}` : 'Levantamiento completo'],
     ['Responsable', `${nombreDe(s.dueno) || s.creadoPor || ''}${s.dueno ? ' (' + s.dueno + ')' : ''}`],
     ['Colaboradores', listaCorreos(s.colaboradores).map(nombreDe).join(', ')],
     ['Fotos y videos tomados', d.fotosDesde ? `${fechaHora(d.fotosDesde)} al ${fechaHora(d.fotosHasta)}` : ''],
     ['Fecha del levantamiento', d.desde ? (fechaLarga(d.desde) + (fechaLarga(d.hasta) !== fechaLarga(d.desde) ? ' al ' + fechaLarga(d.hasta) : '')) : ''],
   ]);
+  if (ubic) {
+    const t = 'Ver ubicación en Google Maps';
+    set(9, 'bold', [29, 78, 216]); doc.text(tx(t), M, y, { baseline: 'top' });
+    doc.link(M, y, doc.getTextWidth(tx(t)), LH(9), { url: linkMaps(ubic.lat, ubic.lng) });
+    y += LH(9) + 3;
+  }
   // Cifras
   const cifras = [['Áreas', d.areas.length], ['Sistemas', d.nSis], ['Equipos', d.nEq], ['Fotos', d.nFotos], ['Videos', d.nVideos]];
   const bw = (CW - 4 * 3) / 5;

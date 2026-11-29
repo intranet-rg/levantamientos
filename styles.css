@@ -261,3 +261,17 @@ body.tema-claro .estado-red { background: #eff6ff; color: #1e40af; }
 .t-terreno i { background: linear-gradient(135deg, #0f2a44 60%, #f59e0b 60%); }
 .t-noche i { background: linear-gradient(135deg, #0b1220 60%, #fbbf24 60%); }
 .t-claro i { background: linear-gradient(135deg, #ffffff 60%, #2563eb 60%); border: 1px solid #e5e7eb; }
+
+/* ---- v2.4: portada y mapa ---- */
+.portada { margin: -14px -14px 12px; height: 190px; overflow: hidden; border-radius: var(--radio) var(--radio) 0 0; background: #dde3ea; }
+.portada img { width: 100%; height: 100%; object-fit: cover; display: block; }
+body.tema-terreno .hero:has(.portada) { border-top: 0; }
+.mini-portada { flex: none; width: 48px; height: 48px; border-radius: 10px; overflow: hidden; display: grid; place-items: center; }
+.mini-portada img { width: 100%; height: 100%; object-fit: cover; }
+.mapa { width: 100%; border-radius: 12px; overflow: hidden; position: relative; z-index: 0; background: #dfe7ef; }
+.mapa-panel { padding: 6px; }
+.mapa-aviso { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 500; background: rgba(17,24,39,.85); color: #fff; font-size: 12px; padding: 6px 8px; border-radius: 8px; }
+.btn-mapa { margin: 0 0 12px; }
+.leaflet-popup-content a { font-weight: 700; }
+body.tema-noche .mapa .leaflet-tile-pane { filter: brightness(.75) contrast(1.1); }
+.leaflet-container svg { width: auto; height: auto; max-width: none; }

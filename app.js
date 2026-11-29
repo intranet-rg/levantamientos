@@ -350,10 +350,12 @@ function comprimir(file, max = 1920, calidad = 0.8) {
 
 /* ---- Fecha y hora en que se tomó la foto/video ---- */
 // 1) EXIF de la cámara (DateTimeOriginal)  2) fecha del archivo  3) momento en que se cargó en la app
-async function leerFechaExif(file) {
+// Lee del EXIF de la foto: fecha de la toma y coordenadas GPS (si la cámara las guardó)
+async function leerExif(file) {
+  const out = {};
   try {
     const v = new DataView(await file.slice(0, 256 * 1024).arrayBuffer());
-    if (v.getUint16(0) !== 0xFFD8) return null;
+    if (v.getUint16(0) !== 0xFFD8) return out;
     let o = 2;
     while (o + 4 < v.byteLength) {
       const marca = v.getUint16(o), largo = v.getUint16(o + 2);
@@ -361,50 +363,79 @@ async function leerFechaExif(file) {
         const t = o + 10, le = v.getUint16(t) === 0x4949;
         const u16 = (x) => v.getUint16(x, le), u32 = (x) => v.getUint32(x, le);
         const texto = (x, n) => { let r = ''; for (let i = 0; i < n; i++) { const c = v.getUint8(x + i); if (!c) break; r += String.fromCharCode(c); } return r; };
+        const racional = (x) => { const d = u32(x + 4); return d ? u32(x) / d : 0; };
         const leerIFD = (ifd) => {
-          const out = {}; const n = u16(t + ifd);
+          const r = {}; const n = u16(t + ifd);
           for (let i = 0; i < n; i++) {
-            const e = t + ifd + 2 + i * 12, tag = u16(e), cnt = u32(e + 4);
-            if (tag === 0x8769) out.exif = u32(e + 8);
-            if ([0x0132, 0x9003, 0x9004, 0x9011].includes(tag)) out[tag] = texto(cnt > 4 ? t + u32(e + 8) : e + 8, cnt);
+            const e = t + ifd + 2 + i * 12, tag = u16(e), tipo = u16(e + 2), cnt = u32(e + 4);
+            const dato = cnt * (tipo === 5 ? 8 : 1) > 4 ? t + u32(e + 8) : e + 8;
+            if (tag === 0x8769 || tag === 0x8825) r[tag] = u32(e + 8);
+            else if (tipo === 2) r[tag] = texto(dato, cnt);
+            else if (tipo === 5) r[tag] = Array.from({ length: cnt }, (_, k) => racional(dato + k * 8));
           }
-          return out;
+          return r;
         };
         const ifd0 = leerIFD(u32(t + 4));
-        const ex = ifd0.exif ? leerIFD(ifd0.exif) : {};
+        const ex = ifd0[0x8769] ? leerIFD(ifd0[0x8769]) : {};
         const f = ex[0x9003] || ex[0x9004] || ifd0[0x0132];
-        const m = f && f.match(/^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
-        if (!m || m[1] === '0000') return null;
-        const off = ex[0x9011];
-        const d = off && /^[+-]\d{2}:\d{2}$/.test(off)
-          ? new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${off}`)
-          : new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]); // hora local del teléfono
-        return isNaN(d) ? null : d.toISOString();
+        const m = typeof f === 'string' && f.match(/^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+        if (m && m[1] !== '0000') {
+          const off = ex[0x9011];
+          const d = typeof off === 'string' && /^[+-]\d{2}:\d{2}$/.test(off)
+            ? new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${off}`)
+            : new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+          if (!isNaN(d)) out.fecha = d.toISOString();
+        }
+        if (ifd0[0x8825]) {
+          const g = leerIFD(ifd0[0x8825]);
+          const dms = (a) => (Array.isArray(a) && a.length === 3 ? a[0] + a[1] / 60 + a[2] / 3600 : NaN);
+          let lat = dms(g[2]), lng = dms(g[4]);
+          if (g[1] === 'S') lat = -lat;
+          if (g[3] === 'W') lng = -lng;
+          if (isFinite(lat) && isFinite(lng) && (lat || lng)) { out.lat = lat; out.lng = lng; }
+        }
+        return out;
       }
       if ((marca & 0xFF00) !== 0xFF00) break;
       o += 2 + largo;
     }
   } catch (e) { /* sin EXIF */ }
-  return null;
+  return out;
 }
-async function fechaToma(file) {
-  const exif = /jpe?g/i.test(file.type || file.name) ? await leerFechaExif(file) : null;
-  if (exif) return { tomadaEn: exif, fechaOrigen: 'camara' };
-  const lm = Number(file.lastModified) || 0;
-  if (lm > Date.parse('2000-01-01') && lm <= Date.now() + 60000) return { tomadaEn: new Date(lm).toISOString(), fechaOrigen: 'archivo' };
-  return { tomadaEn: ahoraISO(), fechaOrigen: 'app' };
+// GPS del teléfono (solo para fotos/videos tomados en el momento con la cámara)
+function posicionActual(ms = 8000) {
+  return new Promise((res) => {
+    if (S.pos && Date.now() - S.pos.t < 120000) return res(S.pos);
+    if (!navigator.geolocation) return res(null);
+    navigator.geolocation.getCurrentPosition(
+      (p) => { S.pos = { lat: p.coords.latitude, lng: p.coords.longitude, t: Date.now() }; res(S.pos); },
+      () => res(null), { enableHighAccuracy: true, timeout: ms, maximumAge: 120000 });
+  });
+}
+async function fechaToma(file, desdeCamara = false) {
+  const ex = /jpe?g/i.test(file.type || file.name) ? await leerExif(file) : {};
+  const out = {};
+  if (ex.fecha) Object.assign(out, { tomadaEn: ex.fecha, fechaOrigen: 'camara' });
+  else {
+    const lm = Number(file.lastModified) || 0;
+    if (lm > Date.parse('2000-01-01') && lm <= Date.now() + 60000) Object.assign(out, { tomadaEn: new Date(lm).toISOString(), fechaOrigen: 'archivo' });
+    else Object.assign(out, { tomadaEn: ahoraISO(), fechaOrigen: 'app' });
+  }
+  if (ex.lat !== undefined) { out.lat = ex.lat.toFixed(6); out.lng = ex.lng.toFixed(6); }
+  else if (desdeCamara) { const p = await posicionActual(); if (p) { out.lat = p.lat.toFixed(6); out.lng = p.lng.toFixed(6); } }
+  return out;
 }
 // Fecha a mostrar: la de la toma; para fotos antiguas (antes de v2.2), la fecha en que se cargó
 const fechaDeMedio = (f) => f.tomadaEn || f.creadoEn;
 const fechaHora = (iso) => (iso ? new Date(iso).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const ORIGEN_FECHA = { camara: 'según la cámara', archivo: 'según el archivo', app: 'al cargarla en la app' };
 
-async function agregarMedios(nivel, padreId, archivos) {
+async function agregarMedios(nivel, padreId, archivos, desdeCamara = false) {
   const etq = S.etiqueta[nivel === 'equipo' ? 'equipo' : 'lugar'];
   for (const file of archivos) {
     try {
       const base = { id: uid(), nivel, padreId, equipoId: nivel === 'equipo' ? padreId : '', etiqueta: etq, nota: '',
-        archivo: '', driveId: '', url: '', eliminado: false, _pending: true, ...(await fechaToma(file)) };
+        archivo: '', driveId: '', url: '', eliminado: false, _pending: true, ...(await fechaToma(file, desdeCamara)) };
       if (String(file.type).startsWith('video/') || /\.(mp4|mov|3gp|webm|m4v)$/i.test(file.name || '')) {
         if (file.size > MAX_VIDEO_MB * 1048576) { toast(`Video muy grande (${mb(file.size)}). Máximo ${MAX_VIDEO_MB} MB: graba clips más cortos.`, 5000); continue; }
         const mime = file.type || 'video/mp4';
@@ -657,7 +688,7 @@ function activarMedios(nivel, padreId) {
   });
   ['#inCam', '#inVid', '#inGal'].forEach((s) => {
     const el = $(s);
-    if (el) el.onchange = async (ev) => { const files = [...ev.target.files]; ev.target.value = ''; await agregarMedios(nivel, padreId, files); };
+    if (el) el.onchange = async (ev) => { const files = [...ev.target.files]; ev.target.value = ''; await agregarMedios(nivel, padreId, files, s !== '#inGal'); };
   });
   pintarMedios(nivel, padreId);
 }
@@ -939,6 +970,104 @@ const ICONOS = {
 };
 const icono = (t) => `<span class="ico ico-${t}">${ICONOS[t]}</span>`;
 
+/* ===================== Portada y ubicación en el mapa ===================== */
+const conGPS = (x) => x && x.lat !== '' && x.lng !== '' && x.lat != null && isFinite(+x.lat) && isFinite(+x.lng) && (+x.lat || +x.lng);
+const mediana = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const linkMaps = (lat, lng) => `https://www.google.com/maps?q=${(+lat).toFixed(6)},${(+lng).toFixed(6)}`;
+
+// Relaciona cada foto con su sitio (rápido, sin consultar uno por uno)
+async function fotosPorSitio() {
+  const [areas, sistemas, equipos, fotos] = await Promise.all(['areas', 'sistemas', 'equipos', 'fotos'].map((e) => DB.all(e)));
+  const M = mapas(areas, sistemas);
+  const E = Object.fromEntries(equipos.map((e) => [e.id, e]));
+  const sitioDe = (f) => {
+    const n = nivelDe(f), p = padreDe(f);
+    if (n === 'sitio') return p;
+    if (n === 'area') return M.A[p]?.sitioId;
+    if (n === 'sistema') return M.sitioSis(M.Si[p]);
+    return E[p] ? M.sitioEq(E[p]) : undefined;
+  };
+  const out = {};
+  fotos.filter(vivo).forEach((f) => { const s = sitioDe(f); if (s) (out[s] = out[s] || []).push(f); });
+  return out;
+}
+
+// Ubicación del levantamiento: la fijada a mano, o el centro de las fotos con GPS
+function ubicacionSitio(sitio, fotos = []) {
+  if (conGPS(sitio)) return { lat: +sitio.lat, lng: +sitio.lng, fuente: 'manual' };
+  const g = fotos.filter(conGPS);
+  if (!g.length) return null;
+  return { lat: mediana(g.map((f) => +f.lat)), lng: mediana(g.map((f) => +f.lng)), fuente: 'fotos', n: g.length };
+}
+
+function crearMapa(el, puntos, { alto = 220 } = {}) {
+  el.style.height = alto + 'px';
+  if (!window.L) { el.innerHTML = '<p class="vacio">El mapa no se pudo cargar.</p>'; return null; }
+  const m = L.map(el, { scrollWheelZoom: false, tap: true });
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(m);
+  const capa = L.featureGroup().addTo(m);
+  puntos.forEach((p) => {
+    const mk = L.circleMarker([p.lat, p.lng], p.chico
+      ? { radius: 5, color: '#fff', weight: 1.5, fillColor: '#2563eb', fillOpacity: .9 }
+      : { radius: 10, color: '#fff', weight: 3, fillColor: '#f59e0b', fillOpacity: 1 }).addTo(capa);
+    if (p.popup) mk.bindPopup(p.popup);
+  });
+  if (puntos.length > 1) m.fitBounds(capa.getBounds().pad(0.25), { maxZoom: 15 });
+  else if (puntos.length === 1) m.setView([puntos[0].lat, puntos[0].lng], 14);
+  else m.setView([-33.45, -70.66], 4);
+  setTimeout(() => m.invalidateSize(), 200);
+  if (!navigator.onLine) el.insertAdjacentHTML('beforeend', '<div class="mapa-aviso">Sin señal: el mapa de fondo no carga, pero los puntos están bien ubicados.</div>');
+  return m;
+}
+
+async function pintarPortada(cont, fotoId) {
+  if (!cont || !fotoId) return;
+  const f = await DB.get('fotos', fotoId);
+  if (!vivo(f)) return;
+  const data = await traerFoto(f);
+  if (data && cont.isConnected) cont.innerHTML = `<img src="${data}" alt="">`;
+}
+
+async function usarComoPortada(fotoId) {
+  const f = await DB.get('fotos', fotoId);
+  const sid = await sitioIdDe('fotos', f);
+  const s = await DB.get('sitios', sid);
+  if (!s) return;
+  s.portadaId = fotoId;
+  await guardar('sitios', s);
+  toast('Portada del levantamiento actualizada ✓');
+}
+
+async function fijarUbicacion(sitioId, quitar = false) {
+  const s = await DB.get('sitios', sitioId);
+  if (quitar) { s.lat = ''; s.lng = ''; }
+  else {
+    toast('Buscando tu ubicación GPS…', 15000);
+    const p = await posicionActual(20000);
+    if (!p) return toast('No se pudo obtener el GPS. Revisa que la app tenga permiso de ubicación.', 5000);
+    s.lat = p.lat.toFixed(6); s.lng = p.lng.toFixed(6);
+  }
+  await guardar('sitios', s);
+  toast(quitar ? 'Se usará la ubicación de las fotos ✓' : 'Ubicación fijada ✓');
+  render();
+}
+
+async function vistaMapa() {
+  cabecera('Mapa de levantamientos', 'Ubicación según GPS', '#/');
+  const sitios = (await DB.all('sitios')).filter(vivo);
+  const porSitio = await fotosPorSitio();
+  const puntos = [], sinUbic = [];
+  sitios.forEach((s) => {
+    const u = ubicacionSitio(s, porSitio[s.id]);
+    if (u) puntos.push({ ...u, popup: `<b>${esc(s.nombre)}</b><br>${esc(s.cliente)}<br><a href="#/sitio/${s.id}">Abrir levantamiento ›</a>` });
+    else sinUbic.push(s);
+  });
+  $('#app').innerHTML = `<div class="panel mapa-panel"><div id="mapaGeneral" class="mapa"></div></div>
+    <p class="nota">${puntos.length} levantamiento(s) en el mapa. La ubicación sale del GPS de las fotos tomadas con la cámara de la app, o de la que fijó el responsable.</p>
+    ${sinUbic.length ? `<h3 class="seccion">Sin ubicación <span>${sinUbic.length}</span></h3>${sinUbic.map((s) => tarjeta(`#/sitio/${s.id}`, esc(s.nombre), esc(s.cliente), '', icono('sitio'))).join('')}` : ''}`;
+  crearMapa($('#mapaGeneral'), puntos, { alto: Math.max(320, Math.round(window.innerHeight * 0.6)) });
+}
+
 async function vistaInicio() {
   cabecera(CONFIG.NOMBRE_APP, S.usuario.nombre + (esAdmin() ? ' · Admin' : ''));
   const [sitios, areas, sistemas, equipos] = await Promise.all(['sitios', 'areas', 'sistemas', 'equipos'].map((e) => DB.all(e)));
@@ -949,7 +1078,7 @@ async function vistaInicio() {
   const mios = lista.filter(esMiembro);
   const otros = lista.filter((s) => !mios.includes(s));
   const tarjetaSitio = (s) => tarjeta(`#/sitio/${s.id}`, `${esc(s.nombre)} ${etiquetaRol(s)}`, esc(s.cliente) + (s.ubicacion ? ' · ' + esc(s.ubicacion) : ''),
-    `<span class="cnt">${nEq[s.id] || 0} eq.</span>`, icono('sitio'));
+    `<span class="cnt">${nEq[s.id] || 0} eq.</span>`, s.portadaId ? `<span class="mini-portada" data-portada="${s.portadaId}">${icono('sitio')}</span>` : icono('sitio'));
   const fotos = (await DB.all('fotos')).filter(vivo);
   const pend = await contarPendientes();
   $('#app').innerHTML = `
@@ -959,6 +1088,7 @@ async function vistaInicio() {
       <div class="stat"><b>${fotos.length}</b><span>Fotos y videos</span></div>
       <div class="stat ${pend ? 'alerta' : ''}"><b>${pend}</b><span>Por sincronizar</span></div>
     </div>
+    <a class="btn ancho btn-mapa" href="#/mapa">🗺 Ver levantamientos en el mapa</a>
     <div class="buscar"><input id="q" type="search" placeholder="Buscar equipo por tag, marca, modelo o serie…"></div>
     <div id="resultados"></div>
     ${esAdmin() && S.solicitudesPend ? `<a class="aviso-cerrado enlace-aviso" href="#/admin">🔔 ${S.solicitudesPend} solicitud(es) de permiso de edición pendientes</a>` : ''}
@@ -968,6 +1098,7 @@ async function vistaInicio() {
       ${otros.length ? `<h3 class="seccion">Otros levantamientos <span>${otros.length}</span></h3>${otros.map(tarjetaSitio).join('')}` : ''}
     </div>
     ${puedeCrearSitio() ? `<button class="fab" onclick="location.hash='#/nuevo/sitios/-'">+ Nuevo sitio</button>` : ''}`;
+  $$('[data-portada]').forEach((el) => pintarPortada(el, el.dataset.portada));
   $('#q').oninput = debounce(async (ev) => {
     const q = ev.target.value.trim().toLowerCase();
     $('#listaSitios').hidden = !!q;
@@ -1074,9 +1205,13 @@ async function vistaSitio(id) {
   const arbol = await arbolSitio(id);
   const fotos = (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === 'equipo');
   const nEqArea = (a) => a.equipos.length + a.sistemas.reduce((n, s) => n + s.equipos.length, 0);
+  const fotosSitio = (await fotosPorSitio())[id] || [];
+  const ubic = ubicacionSitio(sitio, fotosSitio);
+  const portada = sitio.portadaId && fotosSitio.find((f) => f.id === sitio.portadaId);
   $('#app').innerHTML = `
     ${avisoSitio(sitio)}
     <div class="panel info hero">
+      ${portada ? `<div class="portada" id="portada"><div class="sin-local">Cargando portada…</div></div>` : ''}
       ${sitio.ubicacion ? `<div><b>Ubicación:</b> ${esc(sitio.ubicacion)}</div>` : ''}
       ${sitio.contacto ? `<div><b>Contacto:</b> ${esc(sitio.contacto)}</div>` : ''}
       ${sitio.notas ? `<div class="notas">${esc(sitio.notas)}</div>` : ''}
@@ -1084,6 +1219,15 @@ async function vistaSitio(id) {
         ${ed ? `<a class="btn chico" href="#/form/sitios/${id}">Editar sitio</a>` : ''}
         <a class="btn chico primario" href="#/reporte/${id}">📄 Informe PDF / fotos</a>
       </div>
+    </div>
+    <div class="panel">
+      <h3 class="sub">📍 Ubicación en el mapa</h3>
+      ${ubic ? `<div id="mapaSitio" class="mapa"></div>
+        <p class="nota">${ubic.lat.toFixed(5)}, ${ubic.lng.toFixed(5)} · ${ubic.fuente === 'manual' ? 'fijada por el responsable' : `según el GPS de ${ubic.n} foto(s)`} ·
+          <a href="${linkMaps(ubic.lat, ubic.lng)}" target="_blank" rel="noopener">Abrir en Google Maps</a></p>`
+        : '<p class="nota">Aún sin ubicación. Se calcula sola con las fotos tomadas con la cámara de la app (con permiso de ubicación), o puedes fijarla con tu GPS.</p>'}
+      ${ed ? `<div class="acciones-fila"><button class="btn chico" onclick="fijarUbicacion('${id}')">📍 Fijar con mi ubicación actual</button>
+        ${ubic && ubic.fuente === 'manual' ? `<button class="btn chico" onclick="fijarUbicacion('${id}', true)">Usar la de las fotos</button>` : ''}</div>` : ''}
     </div>
     ${panelEquipoTrabajo(sitio)}
     ${esAdmin() ? panelPermisos(sitio) : ''}
@@ -1099,6 +1243,9 @@ async function vistaSitio(id) {
   activarEquipoTrabajo(sitio);
   if (esAdmin()) activarPermisos(sitio);
   activarMedios('sitio', id);
+  if (portada) pintarPortada($('#portada'), portada.id);
+  if (ubic) crearMapa($('#mapaSitio'), [...fotosSitio.filter(conGPS).map((f) => ({ lat: +f.lat, lng: +f.lng, chico: true, popup: `${esc(f.etiqueta)} · ${esc(fecha(fechaDeMedio(f)))}<br><a href="#/foto/${f.id}">Ver ›</a>` })),
+    { lat: ubic.lat, lng: ubic.lng, popup: `<b>${esc(sitio.nombre)}</b>` }]);
 }
 
 function tarjetaSistema(s) {
@@ -1412,7 +1559,9 @@ async function vistaFoto(id) {
       <label class="campo"><span class="lbl">Etiqueta</span><div class="ctrl"><select id="fEtq">${[...new Set([...lista, f.etiqueta])].map((x) => `<option ${x === f.etiqueta ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div></label>
       <label class="campo"><span class="lbl">Nota</span><div class="ctrl"><input id="fNota" value="${esc(f.nota)}" placeholder="Ej: medida de eje con pie de metro"></div></label>
       <div class="fecha-toma">📅 ${f.tomadaEn ? `Tomada el ${esc(fechaHora(f.tomadaEn))} <span class="nota-mini">(${ORIGEN_FECHA[f.fechaOrigen] || ''})</span>` : `Cargada el ${esc(fechaHora(f.creadoEn))} <span class="nota-mini">(foto anterior a la v2.2: no se guardó la hora de la cámara)</span>`}</div>
+      ${conGPS(f) ? `<div class="nota">📍 ${(+f.lat).toFixed(5)}, ${(+f.lng).toFixed(5)} · <a href="${linkMaps(f.lat, f.lng)}" target="_blank" rel="noopener">Ver en Google Maps</a></div>` : ''}
       <div class="nota">${f._pending ? 'Pendiente de subir a Drive' : (f.driveId ? 'Guardado en Drive' : '')} · ${esc(f.creadoPor || '')} · cargada ${fecha(f.creadoEn)}${f.tamano ? ' · ' + mb(f.tamano) : ''}</div>
+      ${esVideo(f) ? '' : `<button class="btn ancho solo-edicion" id="btnPortada">⭐ Usar como portada del levantamiento</button>`}
       <div class="acciones">
         <a class="btn primario" href="${volver}">Listo</a>
         <button class="btn" id="btnBajar1">⬇ Descargar</button>
@@ -1437,6 +1586,8 @@ async function vistaFoto(id) {
   };
   $('#btnBajar1').onclick = async () => descargarMedios([await DB.get('fotos', id)], limpiarArchivo((p && (p.tag || p.nombre)) || 'Archivo'));
   if (!ed) { bloquear($('#panelFoto')); return; }
+  const bp = $('#btnPortada');
+  if (bp) bp.onclick = () => usarComoPortada(id);
   const guardarF = async () => {
     const a = await DB.get('fotos', id);
     a.etiqueta = $('#fEtq').value; a.nota = $('#fNota').value.trim();
@@ -1755,6 +1906,7 @@ async function render() {
       case 'reporte': return await vistaReporte(a);
       case 'admin': return await vistaAdmin();
       case 'papelera': return await vistaPapelera();
+      case 'mapa': return await vistaMapa();
       case 'ajustes': return await vistaAjustes();
       default: return await vistaInicio();
     }
