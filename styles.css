@@ -175,3 +175,89 @@ main { max-width: 760px; margin: 0 auto; padding: 12px; }
 .permiso-fila .fila-add .btn { margin-top: 0; }
 .foto .etq small { display: block; font-weight: 500; font-size: 10px; opacity: .9; }
 .fecha-toma { font-size: 15px; font-weight: 600; margin: 6px 0; }
+
+/* =========================================================
+   v2.3 — Estructura flexible + TEMAS VISUALES
+   (se elige en Ajustes > Apariencia)
+   ========================================================= */
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat { background: var(--panel); border: 1px solid var(--borde); border-radius: var(--radio); padding: 10px 6px; text-align: center; }
+.stat b { display: block; font-size: 22px; line-height: 1.1; color: var(--azul); }
+.stat span { font-size: 11px; color: var(--suave); }
+.stat.alerta b { color: #d97706; }
+@media (max-width: 380px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+.ico { flex: none; width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; }
+.ico svg { width: 22px; height: 22px; }
+.ico-sitio { background: #e0ecff; color: #1d4ed8; }
+.ico-area { background: #fef3c7; color: #b45309; }
+.ico-sistema { background: #dcfce7; color: #15803d; }
+.ico-equipo { background: #ede9fe; color: #6d28d9; }
+.opcion .ico-op { display: inline-grid; }
+.opcion .op-tx { display: flex; flex-direction: column; }
+.opcion .op-tx small { font-weight: 500; font-size: 13px; color: var(--suave); }
+.tarjeta, .panel { transition: box-shadow .15s, transform .1s; }
+
+/* ---------- Tema 1: TERRENO (azul RG + ámbar, por defecto) ---------- */
+body.tema-terreno .barra { background: linear-gradient(135deg, #0f2a44 0%, #16406a 100%); box-shadow: 0 2px 10px rgba(15,42,68,.25); }
+body.tema-terreno .tarjeta, body.tema-terreno .panel, body.tema-terreno .stat { border-color: #e3e8ef; box-shadow: 0 1px 3px rgba(15,42,68,.06), 0 4px 14px rgba(15,42,68,.05); }
+body.tema-terreno .tarjeta:active { transform: scale(.99); }
+body.tema-terreno .seccion { color: #0f2a44; font-weight: 800; }
+body.tema-terreno .hero { border-top: 4px solid var(--acento); }
+body.tema-terreno .fab { box-shadow: 0 8px 22px rgba(245,158,11,.45); }
+
+/* ---------- Tema 2: NOCHE (oscuro, alto contraste, ahorra batería) ---------- */
+body.tema-noche { --azul: #fbbf24; --acento: #f59e0b; --fondo: #0b1220; --panel: #121c2e; --texto: #e5e9f0; --suave: #93a1b5; --borde: #22304a; }
+body.tema-noche, body.tema-noche html { background: var(--fondo); }
+body.tema-noche .barra { background: #0b1220; border-bottom: 1px solid #22304a; }
+body.tema-noche .btn { background: #18243a; color: var(--texto); border-color: #2a3a58; }
+body.tema-noche .btn.primario { background: #f59e0b; color: #111; border-color: #f59e0b; }
+body.tema-noche .btn.peligro { color: #f87171; border-color: #5b2330; }
+body.tema-noche .ctrl input, body.tema-noche .ctrl select, body.tema-noche .ctrl textarea, body.tema-noche .buscar input { background: #0e1726; color: var(--texto); border-color: #2a3a58; }
+body.tema-noche .ctrl input:disabled, body.tema-noche .ctrl select:disabled, body.tema-noche .ctrl textarea:disabled { background: #0e1726; -webkit-text-fill-color: var(--texto); }
+body.tema-noche .grupo summary { background: #172238; }
+body.tema-noche .tarjeta:active { background: #172238; }
+body.tema-noche .opcion, body.tema-noche .etq-btn { background: #121c2e; color: var(--texto); border-color: #2a3a58; }
+body.tema-noche .etq-btn.activa { background: #f59e0b; color: #111; border-color: #f59e0b; }
+body.tema-noche .hoja { background: #121c2e; }
+body.tema-noche .chip { background: #18243a; border-color: #2a3a58; }
+body.tema-noche .valor { background: #0e1726; border-color: #2a3a58; }
+body.tema-noche .seccion span, body.tema-noche .fila-tit span { background: #22304a; color: var(--texto); }
+body.tema-noche .aviso-plazo { background: #0f3323; color: #86efac; }
+body.tema-noche .aviso-cerrado { background: #3a2a07; color: #fcd34d; }
+body.tema-noche .aviso-lectura { background: #1e2547; color: #c7d2fe; }
+body.tema-noche .barra-sel { background: #2b230f; border-color: #6b5313; }
+body.tema-noche .ico-sitio { background: #16294a; color: #93c5fd; } body.tema-noche .ico-area { background: #3a2a07; color: #fcd34d; }
+body.tema-noche .ico-sistema { background: #0f3323; color: #86efac; } body.tema-noche .ico-equipo { background: #2a1f4a; color: #c4b5fd; }
+body.tema-noche .estado-red { background: #3a2a07; color: #fcd34d; }
+body.tema-noche .usr.pendiente { background: #2a1717; border-color: #5b2330; }
+body.tema-noche .mover button { background: #121c2e; border-color: #2a3a58; color: var(--suave); }
+body.tema-noche .foto { background: #18243a; }
+
+/* ---------- Tema 3: CLARO (blanco minimalista, acento azul) ---------- */
+body.tema-claro { --azul: #2563eb; --acento: #2563eb; --fondo: #f5f7fb; --panel: #ffffff; --texto: #0f172a; --suave: #64748b; --borde: #e7ebf3; --radio: 16px; }
+body.tema-claro .barra { background: rgba(255,255,255,.92); color: #0f172a; backdrop-filter: blur(10px); border-bottom: 1px solid #e7ebf3; }
+body.tema-claro .barra .icono, body.tema-claro .barra .sync { color: #0f172a; }
+body.tema-claro .icono:active, body.tema-claro .sync:active { background: #eef2f8; }
+body.tema-claro .badge { background: #2563eb; color: #fff; }
+body.tema-claro .tarjeta, body.tema-claro .panel, body.tema-claro .stat { border-color: transparent; box-shadow: 0 1px 2px rgba(15,23,42,.04), 0 8px 24px rgba(15,23,42,.06); }
+body.tema-claro .btn { border-radius: 999px; }
+body.tema-claro .btn.primario { background: #2563eb; border-color: #2563eb; }
+body.tema-claro .fab { background: #2563eb; color: #fff; box-shadow: 0 10px 26px rgba(37,99,235,.35); }
+body.tema-claro .etq-btn.activa { background: #2563eb; border-color: #2563eb; }
+body.tema-claro .stat b { color: #2563eb; }
+body.tema-claro .seccion { text-transform: none; letter-spacing: 0; font-size: 17px; font-weight: 800; color: #0f172a; }
+body.tema-claro .grupo summary { background: #fff; }
+body.tema-claro .ctrl input, body.tema-claro .ctrl select, body.tema-claro .ctrl textarea { border-color: #dbe2ee; border-radius: 12px; background: #fbfcfe; }
+body.tema-claro .ctrl input:focus, body.tema-claro .ctrl select:focus, body.tema-claro .ctrl textarea:focus { outline-color: rgba(37,99,235,.25); border-color: #2563eb; }
+body.tema-claro .chip-tipo { border-radius: 12px; }
+body.tema-claro .foto { border-radius: 14px; }
+body.tema-claro .estado-red { background: #eff6ff; color: #1e40af; }
+
+/* selector de tema en Ajustes */
+.temas { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+.tema-op { border: 2px solid var(--borde); border-radius: 12px; padding: 8px; background: var(--panel); color: var(--texto); font-weight: 700; font-size: 13px; cursor: pointer; }
+.tema-op.activa { border-color: var(--acento); }
+.tema-op i { display: block; height: 34px; border-radius: 8px; margin-bottom: 6px; }
+.t-terreno i { background: linear-gradient(135deg, #0f2a44 60%, #f59e0b 60%); }
+.t-noche i { background: linear-gradient(135deg, #0b1220 60%, #fbbf24 60%); }
+.t-claro i { background: linear-gradient(135deg, #ffffff 60%, #2563eb 60%); border: 1px solid #e5e7eb; }

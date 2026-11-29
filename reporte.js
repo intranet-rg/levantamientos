@@ -17,33 +17,29 @@ function tx(s) {
 
 async function datosInforme(sitioId, areaId) {
   const sitio = await DB.get('sitios', sitioId);
-  const [areas, sistemas, equipos, fotos] = await Promise.all(['areas', 'sistemas', 'equipos', 'fotos'].map((e) => DB.all(e)));
-  const F = fotos.filter(vivo);
+  const F = (await DB.all('fotos')).filter(vivo);
   const med = (nivel, id) => F.filter((f) => nivelDe(f) === nivel && padreDe(f) === id)
     .sort((a, b) => String(a.creadoEn).localeCompare(String(b.creadoEn)));
-  const porNombre = (a, b) => String(a.nombre).localeCompare(String(b.nombre));
-  const A = areas.filter((a) => vivo(a) && a.sitioId === sitioId && (!areaId || a.id === areaId)).sort(porNombre).map((a) => ({
-    ...a, medios: med('area', a.id),
-    sistemas: sistemas.filter((s) => vivo(s) && s.areaId === a.id).sort(porNombre).map((s) => ({
-      ...s, medios: med('sistema', s.id),
-      equipos: equipos.filter((e) => vivo(e) && e.sistemaId === s.id).sort((x, y) => x.orden - y.orden)
-        .map((e) => ({ ...e, medios: med('equipo', e.id) })),
-    })),
-  }));
-  const d = { sitio, areaId, medios: areaId ? [] : med('sitio', sitioId), areas: A };
-  d.todos = [...d.medios];
+  const arbol = await arbolSitio(sitioId);
+  const conEq = (l) => l.map((e) => ({ ...e, medios: med('equipo', e.id) }));
+  const conSis = (l) => l.map((s) => ({ ...s, medios: med('sistema', s.id), equipos: conEq(s.equipos) }));
+  const A = arbol.areas.filter((a) => !areaId || a.id === areaId)
+    .map((a) => ({ ...a, medios: med('area', a.id), sistemas: conSis(a.sistemas), equipos: conEq(a.equipos) }));
+  const d = { sitio, areaId, medios: areaId ? [] : med('sitio', sitioId), areas: A,
+    sistemas: areaId ? [] : conSis(arbol.sistemas), equipos: areaId ? [] : conEq(arbol.equipos) };
+  // Lista plana de equipos con su ubicación (para la tabla resumen)
+  d.lista = [];
   const fechas = [sitio.creadoEn, sitio.actualizadoEn];
-  A.forEach((a) => {
-    d.todos.push(...a.medios); fechas.push(a.creadoEn, a.actualizadoEn);
-    a.sistemas.forEach((s) => {
-      d.todos.push(...s.medios); fechas.push(s.creadoEn);
-      s.equipos.forEach((e) => { d.todos.push(...e.medios); fechas.push(e.creadoEn, e.actualizadoEn); });
-    });
-  });
+  d.todos = [...d.medios];
+  const verEq = (e, area, sis) => { d.lista.push({ e, area, sis }); d.todos.push(...e.medios); fechas.push(e.creadoEn, e.actualizadoEn); };
+  const verSis = (s, area) => { d.todos.push(...s.medios); fechas.push(s.creadoEn); s.equipos.forEach((e) => verEq(e, area, s.nombre)); };
+  A.forEach((a) => { d.todos.push(...a.medios); fechas.push(a.creadoEn, a.actualizadoEn); a.sistemas.forEach((s) => verSis(s, a.nombre)); a.equipos.forEach((e) => verEq(e, a.nombre, '')); });
+  d.sistemas.forEach((s) => verSis(s, ''));
+  d.equipos.forEach((e) => verEq(e, '', ''));
   const f = fechas.filter(Boolean).sort();
   d.desde = f[0]; d.hasta = f[f.length - 1];
-  d.nSis = A.reduce((n, a) => n + a.sistemas.length, 0);
-  d.nEq = A.reduce((n, a) => n + a.sistemas.reduce((m, s) => m + s.equipos.length, 0), 0);
+  d.nSis = A.reduce((n, a) => n + a.sistemas.length, 0) + d.sistemas.length;
+  d.nEq = d.lista.length;
   d.nFotos = d.todos.filter((x) => !esVideo(x)).length;
   const tomas = d.todos.map(fechaDeMedio).filter(Boolean).sort();
   d.fotosDesde = tomas[0]; d.fotosHasta = tomas[tomas.length - 1];
@@ -223,10 +219,10 @@ async function generarPDF(d, opc, prog) {
   // Resumen de equipos
   const filasEq = [];
   const estados = {};
-  d.areas.forEach((a) => a.sistemas.forEach((si) => si.equipos.forEach((e) => {
-    filasEq.push([a.nombre, si.nombre, e.tag, infoTipo(e.tipo).nombre, [e.marca, e.modelo].filter(Boolean).join(' '), e.estado || '']);
+  d.lista.forEach(({ e, area, sis }) => {
+    filasEq.push([area || '-', sis || '-', e.tag, infoTipo(e.tipo).nombre, [e.marca, e.modelo].filter(Boolean).join(' '), e.estado || '']);
     estados[e.estado || 'Sin estado'] = (estados[e.estado || 'Sin estado'] || 0) + 1;
-  })));
+  });
   if (filasEq.length) {
     subgrupo('Resumen de equipos');
     texto(Object.entries(estados).map(([k, v]) => `${k}: ${v}`).join('   ·   '), 8.5, 'normal', C.suave);
@@ -240,52 +236,66 @@ async function generarPDF(d, opc, prog) {
     await galeria(d.medios);
   }
 
-  // ---------- Áreas ----------
-  for (const a of d.areas) {
+  async function pintarEquipo(e) {
+    ensure(55);
+    const t = infoTipo(e.tipo);
+    doc.setFillColor(...hex(t.color)); doc.roundedRect(M, y, 16, 8, 1.5, 1.5, 'F');
+    set(8, 'bold', [255, 255, 255]); doc.text(tx(t.pref), M + 8, y + 4, { align: 'center', baseline: 'middle' });
+    set(11.5, 'bold', C.texto); doc.text(tx(`${e.tag}  ·  ${t.nombre}`), M + 19, y + 1.5, { baseline: 'top' });
+    if (e.estado) { set(8.5, 'bold', hex(COLOR_ESTADO[e.estado] || '#6b7280')); doc.text(tx(e.estado), M + CW, y + 2, { align: 'right', baseline: 'top' }); }
+    y += 10.5;
+    const av = avance(e.tipo, e.datos);
+    kv([['Marca', e.marca], ['Modelo', e.modelo], ['N° de serie', e.serie],
+      ['Datos obligatorios', av.total ? `${av.ok} de ${av.total} completos` : '']]);
+    const de = e.datos || {};
+    for (const g of agrupar(plantilla(e.tipo))) {
+      const filas = g.campos.map((p) => [p.etiqueta, String(de[p.campo] ?? '').trim() ? `${de[p.campo]} ${p.unidad || ''}`.trim() : '']);
+      if (!filas.some(([, v]) => v)) continue;
+      subgrupo(g.nombre);
+      kv(filas);
+    }
+    const otros = otrosDatos(e.tipo, de);
+    if (otros.length && opc.otros) { subgrupo('Otros datos registrados'); kv(otros.map(([k, v]) => [etiquetaCampo(k), v])); }
+    if (String(e.observaciones || '').trim()) { subgrupo('Observaciones'); texto(e.observaciones, 9); }
+    if (e.medios.length) { subgrupo(`Fotos y videos (${e.medios.length})`); await galeria(e.medios); }
+    y += 3;
+  }
+  async function pintarSistema(si) {
+    ensure(40);
+    doc.setFillColor(...C.acento); doc.rect(M, y, 1.8, 8, 'F');
+    set(12, 'bold', C.azul); doc.text(tx('Sistema: ' + si.nombre), M + 4.5, y + 1.4, { baseline: 'top' });
+    y += 10;
+    if (si.equipos.length) texto('Cadena: ' + si.equipos.map((e) => e.tag).join('  ->  '), 8, 'normal', C.suave);
+    const dsi = si.datos || {};
+    const filasSi = plantilla('_sistema').map((p) => [p.etiqueta, String(dsi[p.campo] ?? '').trim() ? `${dsi[p.campo]} ${p.unidad || ''}`.trim() : '']);
+    if (filasSi.some(([, v]) => v)) kv(filasSi);
+    if (si.medios.length) { subgrupo('Fotos y videos del sistema'); await galeria(si.medios); }
+    for (const e of si.equipos) await pintarEquipo(e);
+  }
+  function tituloSeccion(t) {
     nueva();
     doc.setFillColor(...C.azul); doc.rect(M, y, CW, 10, 'F');
-    set(13, 'bold', [255, 255, 255]); doc.text(tx('Área: ' + a.nombre), M + 3, y + 2.6, { baseline: 'top' });
+    set(13, 'bold', [255, 255, 255]); doc.text(tx(t), M + 3, y + 2.6, { baseline: 'top' });
     y += 13;
+  }
+
+  // ---------- Áreas ----------
+  for (const a of d.areas) {
+    tituloSeccion('Área: ' + a.nombre);
     texto(a.notas, 9);
     if (a.medios.length) { subgrupo('Fotos y videos del área'); await galeria(a.medios); }
-    if (!a.sistemas.length) texto('Sin sistemas registrados en esta área.', 8.5, 'italic', C.suave);
-
-    for (const si of a.sistemas) {
-      ensure(40);
-      doc.setFillColor(...C.acento); doc.rect(M, y, 1.8, 8, 'F');
-      set(12, 'bold', C.azul); doc.text(tx('Sistema: ' + si.nombre), M + 4.5, y + 1.4, { baseline: 'top' });
-      y += 10;
-      if (si.equipos.length) texto('Cadena: ' + si.equipos.map((e) => e.tag).join('  ->  '), 8, 'normal', C.suave);
-      const dsi = si.datos || {};
-      const filasSi = plantilla('_sistema').map((p) => [p.etiqueta, String(dsi[p.campo] ?? '').trim() ? `${dsi[p.campo]} ${p.unidad || ''}`.trim() : '']);
-      if (filasSi.some(([, v]) => v)) kv(filasSi);
-      if (si.medios.length) { subgrupo('Fotos y videos del sistema'); await galeria(si.medios); }
-
-      for (const e of si.equipos) {
-        ensure(55);
-        const t = infoTipo(e.tipo);
-        doc.setFillColor(...hex(t.color)); doc.roundedRect(M, y, 16, 8, 1.5, 1.5, 'F');
-        set(8, 'bold', [255, 255, 255]); doc.text(tx(t.pref), M + 8, y + 4, { align: 'center', baseline: 'middle' });
-        set(11.5, 'bold', C.texto); doc.text(tx(`${e.tag}  ·  ${t.nombre}`), M + 19, y + 1.5, { baseline: 'top' });
-        if (e.estado) { set(8.5, 'bold', hex(COLOR_ESTADO[e.estado] || '#6b7280')); doc.text(tx(e.estado), M + CW, y + 2, { align: 'right', baseline: 'top' }); }
-        y += 10.5;
-        const av = avance(e.tipo, e.datos);
-        kv([['Marca', e.marca], ['Modelo', e.modelo], ['N° de serie', e.serie],
-          ['Datos obligatorios', av.total ? `${av.ok} de ${av.total} completos` : '']]);
-        const de = e.datos || {};
-        for (const g of agrupar(plantilla(e.tipo))) {
-          const filas = g.campos.map((p) => [p.etiqueta, String(de[p.campo] ?? '').trim() ? `${de[p.campo]} ${p.unidad || ''}`.trim() : '']);
-          if (!filas.some(([, v]) => v)) continue;
-          subgrupo(g.nombre);
-          kv(filas);
-        }
-        const otros = otrosDatos(e.tipo, de);
-        if (otros.length && opc.otros) { subgrupo('Otros datos registrados'); kv(otros.map(([k, v]) => [etiquetaCampo(k), v])); }
-        if (String(e.observaciones || '').trim()) { subgrupo('Observaciones'); texto(e.observaciones, 9); }
-        if (e.medios.length) { subgrupo(`Fotos y videos (${e.medios.length})`); await galeria(e.medios); }
-        y += 3;
-      }
+    if (!a.sistemas.length && !a.equipos.length) texto('Sin sistemas ni equipos registrados en esta área.', 8.5, 'italic', C.suave);
+    for (const si of a.sistemas) await pintarSistema(si);
+    if (a.equipos.length) {
+      ensure(30); subgrupo(a.sistemas.length ? 'Otros equipos del área' : 'Equipos del área');
+      for (const e of a.equipos) await pintarEquipo(e);
     }
+  }
+  // ---------- Sistemas y equipos directos del sitio (sin área) ----------
+  if (d.sistemas.length || d.equipos.length) {
+    tituloSeccion('Sistemas y equipos del sitio (sin área)');
+    for (const si of d.sistemas) await pintarSistema(si);
+    if (d.equipos.length) { ensure(30); subgrupo('Equipos del sitio'); for (const e of d.equipos) await pintarEquipo(e); }
   }
 
   // ---------- Encabezado y pie ----------
@@ -335,18 +345,27 @@ async function generarZIP(d, opc, prog, pdf) {
     else faltan.push(ruta);
   }
   for (const f of d.medios) await agregar(`${raiz}/00 General sitio`, 'Sitio', f);
+  const zEq = async (carpeta, l, desde = 1) => {
+    for (const [ie, e] of l.entries()) {
+      const ce = `${carpeta}/${n2(ie + desde)} ${limpiarN(e.tag)} ${limpiarN(infoTipo(e.tipo).nombre)}`;
+      for (const f of e.medios) await agregar(ce, limpiarN(e.tag), f);
+    }
+  };
+  const zSis = async (carpeta, l) => {
+    for (const [is, si] of l.entries()) {
+      const cs = `${carpeta}/${n2(is + 1)} ${limpiarN(si.nombre)}`;
+      for (const f of si.medios) await agregar(`${cs}/00 General sistema`, limpiarN(si.nombre), f);
+      await zEq(cs, si.equipos);
+    }
+  };
   for (const [ia, a] of d.areas.entries()) {
     const ca = `${raiz}/${n2(ia + 1)} ${limpiarN(a.nombre)}`;
     for (const f of a.medios) await agregar(`${ca}/00 General area`, limpiarN(a.nombre), f);
-    for (const [is, si] of a.sistemas.entries()) {
-      const cs = `${ca}/${n2(is + 1)} ${limpiarN(si.nombre)}`;
-      for (const f of si.medios) await agregar(`${cs}/00 General sistema`, limpiarN(si.nombre), f);
-      for (const [ie, e] of si.equipos.entries()) {
-        const ce = `${cs}/${n2(ie + 1)} ${limpiarN(e.tag)} ${limpiarN(infoTipo(e.tipo).nombre)}`;
-        for (const f of e.medios) await agregar(ce, limpiarN(e.tag), f);
-      }
-    }
+    await zSis(ca, a.sistemas);
+    await zEq(ca, a.equipos, a.sistemas.length + 1);
   }
+  await zSis(`${raiz}/99 Sin area`, d.sistemas);
+  await zEq(`${raiz}/99 Sin area`, d.equipos, d.sistemas.length + 1);
   if (pdf) zip.file(`${raiz}/Informe ${raiz}.pdf`, pdf);
   if (videosFuera.length) zip.file(`${raiz}/Videos (enlaces Drive).txt`, 'Videos no incluidos en el ZIP (ver en Drive):\r\n\r\n' + videosFuera.join('\r\n'));
   if (faltan.length) zip.file(`${raiz}/FALTANTES.txt`, 'Fotos que no se pudieron descargar (sin señal o aún no subidas):\r\n\r\n' + faltan.join('\r\n'));

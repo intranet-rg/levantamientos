@@ -139,8 +139,8 @@ async function sitioIdDe(ent, rec) {
   if (!rec) return null;
   if (ent === 'sitios') return rec.id;
   if (ent === 'areas') return rec.sitioId;
-  if (ent === 'sistemas') return (await DB.get('areas', rec.areaId))?.sitioId;
-  if (ent === 'equipos') return sitioIdDe('sistemas', await DB.get('sistemas', rec.sistemaId));
+  if (ent === 'sistemas') return rec.areaId ? (await DB.get('areas', rec.areaId))?.sitioId : rec.sitioId;
+  if (ent === 'equipos') { const [n, p] = padreEquipo(rec); return n === 'sitio' ? p : sitioIdDe(ENT_NIVEL[n], await DB.get(ENT_NIVEL[n], p)); }
   if (ent === 'fotos') { const e = ENT_NIVEL[nivelDe(rec)]; return sitioIdDe(e, await DB.get(e, padreDe(rec))); }
   return null;
 }
@@ -536,19 +536,15 @@ function modalOpciones(titulo, opciones, alElegir) {
 async function destinosMover(nivel, padreId) {
   const sid = await sitioIdDe(ENT_NIVEL[nivel], await DB.get(ENT_NIVEL[nivel], padreId));
   const sitio = await DB.get('sitios', sid);
-  const porNombre = (a, b) => String(a.nombre).localeCompare(String(b.nombre));
+  const arbol = await arbolSitio(sid);
   const out = [];
   const add = (nv, id, html, clase) => { if (!(nv === nivel && id === padreId)) out.push({ v: `${nv}|${id}`, html, clase }); };
+  const eqs = (l, clase) => l.forEach((e) => add('equipo', e.id, `${chipTipo(e.tipo)} ${esc(e.tag)}`, clase));
+  const sis = (s, c1, c2) => { add('sistema', s.id, `▸ Sistema: ${esc(s.nombre)}`, c1); eqs(s.equipos, c2); };
   add('sitio', sid, `📍 General del sitio: ${esc(sitio?.nombre || '')}`, 'n0');
-  const sistemas = (await DB.all('sistemas')).filter(vivo).sort(porNombre);
-  const equipos = (await DB.all('equipos')).filter(vivo).sort((a, b) => a.orden - b.orden);
-  for (const a of (await hijos('areas', 'sitioId', sid)).sort(porNombre)) {
-    add('area', a.id, `▸ Área: ${esc(a.nombre)}`, 'n1');
-    for (const si of sistemas.filter((x) => x.areaId === a.id)) {
-      add('sistema', si.id, `▸ Sistema: ${esc(si.nombre)}`, 'n2');
-      for (const e of equipos.filter((x) => x.sistemaId === si.id)) add('equipo', e.id, `${chipTipo(e.tipo)} ${esc(e.tag)}`, 'n3');
-    }
-  }
+  arbol.areas.forEach((a) => { add('area', a.id, `▸ Área: ${esc(a.nombre)}`, 'n1'); a.sistemas.forEach((s) => sis(s, 'n2', 'n3')); eqs(a.equipos, 'n2'); });
+  arbol.sistemas.forEach((s) => sis(s, 'n1', 'n2'));
+  eqs(arbol.equipos, 'n1');
   return out;
 }
 
@@ -808,8 +804,8 @@ function cabecera(titulo, subtitulo = '', volver = null) {
 
 async function ruta(ent, id) {
   const out = {};
-  if (ent === 'equipos') { out.equipo = await DB.get('equipos', id); id = out.equipo?.sistemaId; ent = 'sistemas'; }
-  if (ent === 'sistemas') { out.sistema = await DB.get('sistemas', id); id = out.sistema?.areaId; ent = 'areas'; }
+  if (ent === 'equipos') { const e = out.equipo = await DB.get('equipos', id); if (!e) return out; [ent, id] = ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(e)); }
+  if (ent === 'sistemas') { const s = out.sistema = await DB.get('sistemas', id); if (!s) return out; [ent, id] = ((p) => [ENT_NIVEL[p[0]], p[1]])(padreSistema(s)); }
   if (ent === 'areas') { out.area = await DB.get('areas', id); id = out.area?.sitioId; ent = 'sitios'; }
   if (ent === 'sitios') out.sitio = await DB.get('sitios', id);
   return out;
@@ -907,22 +903,62 @@ async function vistaLogin() {
   google.accounts.id.renderButton(caja, { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with', locale: 'es', width: 280 });
 }
 
+/* ---- Estructura flexible: Sitio › (Área) › (Sistema) › Equipo ----
+   Un equipo puede estar dentro de un sistema, directo en un área o directo en el sitio.
+   Un sistema puede estar en un área o directo en el sitio. */
+const porNombre = (a, b) => String(a.nombre).localeCompare(String(b.nombre));
+const CAMPO_PADRE = { sitio: 'sitioId', area: 'areaId', sistema: 'sistemaId' };
+const padreEquipo = (e) => (e.sistemaId ? ['sistema', e.sistemaId] : e.areaId ? ['area', e.areaId] : ['sitio', e.sitioId]);
+const padreSistema = (s) => (s.areaId ? ['area', s.areaId] : ['sitio', s.sitioId]);
+const mismoPadre = (e, nivel, id) => { const [n, p] = padreEquipo(e); return n === nivel && p === id; };
+async function equiposEn(nivel, id) { return (await DB.all('equipos')).filter((e) => vivo(e) && mismoPadre(e, nivel, id)).sort((a, b) => a.orden - b.orden); }
+function mapas(areas, sistemas) {
+  const A = Object.fromEntries(areas.map((a) => [a.id, a])), Si = Object.fromEntries(sistemas.map((s) => [s.id, s]));
+  const sitioSis = (s) => (s ? (s.areaId ? A[s.areaId]?.sitioId : s.sitioId) : undefined);
+  const sitioEq = (e) => (e.sistemaId ? sitioSis(Si[e.sistemaId]) : e.areaId ? A[e.areaId]?.sitioId : e.sitioId);
+  const areaEq = (e) => (e.sistemaId ? Si[e.sistemaId]?.areaId : e.areaId);
+  return { A, Si, sitioSis, sitioEq, areaEq };
+}
+async function arbolSitio(sid) {
+  const [areas, sistemas, equipos] = await Promise.all(['areas', 'sistemas', 'equipos'].map((e) => DB.all(e)));
+  const V = (l) => l.filter(vivo);
+  const eqDe = (n, id) => V(equipos).filter((e) => mismoPadre(e, n, id)).sort((a, b) => a.orden - b.orden);
+  const nodoSis = (s) => ({ ...s, equipos: eqDe('sistema', s.id) });
+  return {
+    areas: V(areas).filter((a) => a.sitioId === sid).sort(porNombre).map((a) => ({
+      ...a, sistemas: V(sistemas).filter((s) => s.areaId === a.id).sort(porNombre).map(nodoSis), equipos: eqDe('area', a.id) })),
+    sistemas: V(sistemas).filter((s) => !s.areaId && s.sitioId === sid).sort(porNombre).map(nodoSis),
+    equipos: eqDe('sitio', sid),
+  };
+}
+const ICONOS = {
+  sitio: '<svg viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>',
+  area: '<svg viewBox="0 0 24 24"><path d="M3 7l9-4 9 4-9 4-9-4z"/><path d="M3 12l9 4 9-4M3 17l9 4 9-4"/></svg>',
+  sistema: '<svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg>',
+  equipo: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>',
+};
+const icono = (t) => `<span class="ico ico-${t}">${ICONOS[t]}</span>`;
+
 async function vistaInicio() {
   cabecera(CONFIG.NOMBRE_APP, S.usuario.nombre + (esAdmin() ? ' · Admin' : ''));
   const [sitios, areas, sistemas, equipos] = await Promise.all(['sitios', 'areas', 'sistemas', 'equipos'].map((e) => DB.all(e)));
-  const area = Object.fromEntries(areas.map((a) => [a.id, a]));
-  const sis = Object.fromEntries(sistemas.map((s) => [s.id, s]));
+  const M = mapas(areas, sistemas);
   const nEq = {};
-  equipos.filter(vivo).forEach((e) => {
-    const s = sis[e.sistemaId]; const a = s && area[s.areaId];
-    if (a) nEq[a.sitioId] = (nEq[a.sitioId] || 0) + 1;
-  });
+  equipos.filter(vivo).forEach((e) => { const sid = M.sitioEq(e); if (sid) nEq[sid] = (nEq[sid] || 0) + 1; });
   const lista = sitios.filter(vivo).sort((a, b) => (a.cliente + a.nombre).localeCompare(b.cliente + b.nombre));
   const mios = lista.filter(esMiembro);
   const otros = lista.filter((s) => !mios.includes(s));
   const tarjetaSitio = (s) => tarjeta(`#/sitio/${s.id}`, `${esc(s.nombre)} ${etiquetaRol(s)}`, esc(s.cliente) + (s.ubicacion ? ' · ' + esc(s.ubicacion) : ''),
-    `<span class="cnt">${nEq[s.id] || 0} eq.</span>`);
+    `<span class="cnt">${nEq[s.id] || 0} eq.</span>`, icono('sitio'));
+  const fotos = (await DB.all('fotos')).filter(vivo);
+  const pend = await contarPendientes();
   $('#app').innerHTML = `
+    <div class="stats">
+      <div class="stat"><b>${lista.length}</b><span>Levantamientos</span></div>
+      <div class="stat"><b>${equipos.filter(vivo).length}</b><span>Equipos</span></div>
+      <div class="stat"><b>${fotos.length}</b><span>Fotos y videos</span></div>
+      <div class="stat ${pend ? 'alerta' : ''}"><b>${pend}</b><span>Por sincronizar</span></div>
+    </div>
     <div class="buscar"><input id="q" type="search" placeholder="Buscar equipo por tag, marca, modelo o serie…"></div>
     <div id="resultados"></div>
     ${esAdmin() && S.solicitudesPend ? `<a class="aviso-cerrado enlace-aviso" href="#/admin">🔔 ${S.solicitudesPend} solicitud(es) de permiso de edición pendientes</a>` : ''}
@@ -939,8 +975,8 @@ async function vistaInicio() {
     const sitio = Object.fromEntries(sitios.map((s) => [s.id, s]));
     const r = equipos.filter(vivo).filter((e) => [e.tag, e.marca, e.modelo, e.serie, infoTipo(e.tipo).nombre].join(' ').toLowerCase().includes(q)).slice(0, 50);
     $('#resultados').innerHTML = r.length ? r.map((e) => {
-      const s = sis[e.sistemaId] || {}; const a = area[s.areaId] || {}; const si = sitio[a.sitioId] || {};
-      return tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} · ${esc(infoTipo(e.tipo).nombre)}`, [si.nombre, a.nombre, s.nombre].map(esc).join(' › '), '', chipTipo(e.tipo));
+      const s = M.Si[e.sistemaId] || {}; const a = M.A[M.areaEq(e)] || {}; const si = sitio[M.sitioEq(e)] || {};
+      return tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} · ${esc(infoTipo(e.tipo).nombre)}`, [si.nombre, a.nombre, s.nombre].filter(Boolean).map(esc).join(' › '), '', chipTipo(e.tipo));
     }).join('') : '<p class="vacio">Sin resultados.</p>';
   }, 200);
 }
@@ -1035,11 +1071,12 @@ async function vistaSitio(id) {
   if (!vivo(sitio)) { location.hash = '#/'; return; }
   const ed = puedeEditarSitio(sitio);
   cabecera(sitio.nombre, sitio.cliente, '#/');
-  const areas = (await hijos('areas', 'sitioId', id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
-  const sistemas = (await DB.all('sistemas')).filter(vivo);
+  const arbol = await arbolSitio(id);
+  const fotos = (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === 'equipo');
+  const nEqArea = (a) => a.equipos.length + a.sistemas.reduce((n, s) => n + s.equipos.length, 0);
   $('#app').innerHTML = `
     ${avisoSitio(sitio)}
-    <div class="panel info">
+    <div class="panel info hero">
       ${sitio.ubicacion ? `<div><b>Ubicación:</b> ${esc(sitio.ubicacion)}</div>` : ''}
       ${sitio.contacto ? `<div><b>Contacto:</b> ${esc(sitio.contacto)}</div>` : ''}
       ${sitio.notas ? `<div class="notas">${esc(sitio.notas)}</div>` : ''}
@@ -1051,14 +1088,22 @@ async function vistaSitio(id) {
     ${panelEquipoTrabajo(sitio)}
     ${esAdmin() ? panelPermisos(sitio) : ''}
     <div id="medios">${panelMedios('sitio', 'Registro general del sitio (fotos y videos)')}</div>
-    <h3 class="seccion">Áreas <span>${areas.length}</span></h3>
-    ${areas.length ? areas.map((a) => tarjeta(`#/area/${a.id}`, esc(a.nombre), esc(a.notas || ''),
-      `<span class="cnt">${sistemas.filter((s) => s.areaId === a.id).length} sist.</span>`)).join('') : '<p class="vacio">Agrega las áreas o zonas que vas a recorrer.</p>'}
-    ${ed ? `<button class="fab" onclick="location.hash='#/nuevo/areas/${id}'">+ Nueva área</button>` : ''}`;
+    <h3 class="seccion">Áreas <span>${arbol.areas.length}</span></h3>
+    ${arbol.areas.length ? arbol.areas.map((a) => tarjeta(`#/area/${a.id}`, esc(a.nombre), esc(a.notas || ''),
+      `<span class="cnt">${a.sistemas.length} sist. · ${nEqArea(a)} eq.</span>`, icono('area'))).join('')
+      : `<p class="vacio">${ed ? 'Usa “+ Agregar” para crear áreas, sistemas o equipos.' : 'Sin áreas.'}</p>`}
+    ${arbol.sistemas.length ? `<h3 class="seccion">Sistemas del sitio <span>${arbol.sistemas.length}</span></h3>${arbol.sistemas.map(tarjetaSistema).join('')}` : ''}
+    ${arbol.equipos.length ? `<h3 class="seccion">Equipos del sitio <span>${arbol.equipos.length}</span></h3>${listaEquiposHTML(arbol.equipos, ed, fotos, false)}` : ''}
+    ${ed ? `<button class="fab" onclick="menuAgregar('sitio','${id}')">+ Agregar</button>` : ''}`;
   if (!ed) bloquear($('#medios'));
   activarEquipoTrabajo(sitio);
   if (esAdmin()) activarPermisos(sitio);
   activarMedios('sitio', id);
+}
+
+function tarjetaSistema(s) {
+  return tarjeta(`#/sistema/${s.id}`, esc(s.nombre), s.equipos.map((e) => esc(e.tag)).join(' → ') || esc(s.datos?.aplicacion || 'Sin equipos'),
+    `<span class="cnt">${s.equipos.length} eq.</span>`, icono('sistema'));
 }
 
 async function vistaArea(id) {
@@ -1066,20 +1111,18 @@ async function vistaArea(id) {
   if (!vivo(area)) { location.hash = '#/'; return; }
   const ed = puedeEditarSitio(sitio);
   cabecera(area.nombre, sitio?.nombre || '', `#/sitio/${area.sitioId}`);
-  const sistemas = (await hijos('sistemas', 'areaId', id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
-  const equipos = (await DB.all('equipos')).filter(vivo);
+  const arbol = await arbolSitio(area.sitioId);
+  const nodo = arbol.areas.find((a) => a.id === id) || { sistemas: [], equipos: [] };
+  const fotos = (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === 'equipo');
   $('#app').innerHTML = `
     ${avisoSitio(sitio)}
     ${area.notas || ed ? `<div class="panel info">${area.notas ? `<div class="notas">${esc(area.notas)}</div>` : ''}
       ${ed ? `<a class="btn chico" href="#/form/areas/${id}">Editar área</a>` : ''}</div>` : ''}
     <div id="medios">${panelMedios('area', 'Fotos y videos del área')}</div>
-    <h3 class="seccion">Sistemas <span>${sistemas.length}</span></h3>
-    ${sistemas.length ? sistemas.map((s) => {
-      const eqs = equipos.filter((e) => e.sistemaId === s.id).sort((a, b) => a.orden - b.orden);
-      return tarjeta(`#/sistema/${s.id}`, esc(s.nombre), eqs.map((e) => esc(e.tag)).join(' → ') || esc(s.datos?.aplicacion || 'Sin equipos'),
-        `<span class="cnt">${eqs.length} eq.</span>`);
-    }).join('') : '<p class="vacio">Los sistemas son opcionales. Un sistema es un accionamiento completo: ej. motor → acople → reductor.</p>'}
-    ${ed ? `<button class="fab" onclick="location.hash='#/nuevo/sistemas/${id}'">+ Nuevo sistema</button>` : ''}`;
+    ${nodo.sistemas.length ? `<h3 class="seccion">Sistemas <span>${nodo.sistemas.length}</span></h3>${nodo.sistemas.map(tarjetaSistema).join('')}` : ''}
+    ${nodo.equipos.length ? `<h3 class="seccion">Equipos del área <span>${nodo.equipos.length}</span></h3>${listaEquiposHTML(nodo.equipos, ed, fotos, false)}` : ''}
+    ${!nodo.sistemas.length && !nodo.equipos.length ? `<p class="vacio">${ed ? 'Usa “+ Agregar” para crear un sistema (motor → acople → reductor) o agregar equipos directo en esta área.' : 'Sin sistemas ni equipos.'}</p>` : ''}
+    ${ed ? `<button class="fab" onclick="menuAgregar('area','${id}')">+ Agregar</button>` : ''}`;
   if (!ed) bloquear($('#medios'));
   activarMedios('area', id);
 }
@@ -1089,12 +1132,29 @@ function chipTipo(tipo) {
   return `<span class="chip-tipo" style="background:${t.color}">${esc(t.pref)}</span>`;
 }
 
+function listaEquiposHTML(equipos, ed, fotos, cadena) {
+  return `<div class="cadena">${equipos.map((e, i) => {
+    const av = avance(e.tipo, e.datos);
+    const nf = fotos.filter((f) => padreDe(f) === e.id).length;
+    return `<div class="eslabon">
+      ${tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} <small>${esc(infoTipo(e.tipo).nombre)}</small>`,
+        `${esc([e.marca, e.modelo].filter(Boolean).join(' ') || 'Sin marca/modelo')}`,
+        `<span class="estado" style="background:${COLOR_ESTADO[e.estado] || '#999'}" title="${esc(e.estado)}"></span>
+         <span class="cnt">${nf} archivo${nf === 1 ? '' : 's'} · ${av.ok}/${av.total} oblig.</span>`, chipTipo(e.tipo))}
+      ${ed && equipos.length > 1 ? `<div class="mover">
+        <button ${i === 0 ? 'disabled' : ''} onclick="moverEquipo('${e.id}',-1)" aria-label="Subir">▲</button>
+        <button ${i === equipos.length - 1 ? 'disabled' : ''} onclick="moverEquipo('${e.id}',1)" aria-label="Bajar">▼</button>
+      </div>` : ''}
+    </div>${cadena && i < equipos.length - 1 ? `<div class="conector" ${ed ? '' : 'style="margin-right:0"'}>↓</div>` : ''}`;
+  }).join('')}</div>`;
+}
+
 async function vistaSistema(id) {
   const { sistema, area, sitio } = await ruta('sistemas', id);
   if (!vivo(sistema)) { location.hash = '#/'; return; }
   const ed = puedeEditarSitio(sitio);
-  cabecera(sistema.nombre, [sitio?.nombre, area?.nombre].filter(Boolean).join(' › '), `#/area/${sistema.areaId}`);
-  const equipos = (await hijos('equipos', 'sistemaId', id)).sort((a, b) => a.orden - b.orden);
+  cabecera(sistema.nombre, [sitio?.nombre, area?.nombre].filter(Boolean).join(' › '), rutaNivel(...padreSistema(sistema)));
+  const equipos = await equiposEn('sistema', id);
   const fotos = (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === 'equipo');
   const d = sistema.datos || {};
   const resumen = plantilla('_sistema').filter((p) => d[p.campo]).slice(0, 4)
@@ -1105,23 +1165,9 @@ async function vistaSistema(id) {
       <a class="btn chico" href="#/form/sistemas/${id}">${ed ? 'Editar sistema / aplicación' : 'Ver datos del sistema'}</a></div>
     <div id="medios">${panelMedios('sistema', 'Fotos y videos del sistema')}</div>
     <h3 class="seccion">Equipos en orden de transmisión <span>${equipos.length}</span></h3>
-    <div class="cadena">
-    ${equipos.length ? equipos.map((e, i) => {
-      const av = avance(e.tipo, e.datos);
-      const nf = fotos.filter((f) => padreDe(f) === e.id).length;
-      return `<div class="eslabon">
-        ${tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} <small>${esc(infoTipo(e.tipo).nombre)}</small>`,
-          `${esc([e.marca, e.modelo].filter(Boolean).join(' ') || 'Sin marca/modelo')}`,
-          `<span class="estado" style="background:${COLOR_ESTADO[e.estado] || '#999'}" title="${esc(e.estado)}"></span>
-           <span class="cnt">${nf} archivo${nf === 1 ? '' : 's'} · ${av.ok}/${av.total} oblig.</span>`, chipTipo(e.tipo))}
-        ${ed ? `<div class="mover">
-          <button ${i === 0 ? 'disabled' : ''} onclick="moverEquipo('${e.id}',-1)" aria-label="Subir">▲</button>
-          <button ${i === equipos.length - 1 ? 'disabled' : ''} onclick="moverEquipo('${e.id}',1)" aria-label="Bajar">▼</button>
-        </div>` : ''}
-      </div>${i < equipos.length - 1 ? `<div class="conector" ${ed ? '' : 'style="margin-right:0"'}>↓</div>` : ''}`;
-    }).join('') : '<p class="vacio">Agrega los equipos en el orden de la transmisión: motor → acople → reductor → carga. El variador o tablero también van aquí aunque estén en otra sala.</p>'}
-    </div>
-    ${ed ? `<button class="fab" onclick="elegirTipo('${id}')">+ Agregar equipo</button>` : ''}`;
+    ${equipos.length ? listaEquiposHTML(equipos, ed, fotos, true)
+      : '<p class="vacio">Agrega los equipos en el orden de la transmisión: motor → acople → reductor → carga. El variador o tablero también van aquí aunque estén en otra sala.</p>'}
+    ${ed ? `<button class="fab" onclick="elegirTipo('sistema','${id}')">+ Agregar equipo</button>` : ''}`;
   if (!ed) bloquear($('#medios'));
   activarMedios('sistema', id);
 }
@@ -1129,7 +1175,7 @@ async function vistaSistema(id) {
 async function moverEquipo(id, delta) {
   const e = await DB.get('equipos', id);
   if (!(await puedeEditarEnt('equipos', e))) return;
-  const lista = (await hijos('equipos', 'sistemaId', e.sistemaId)).sort((a, b) => a.orden - b.orden);
+  const lista = await equiposEn(...padreEquipo(e));
   lista.forEach((x, i) => { x.orden = i + 1; });
   const i = lista.findIndex((x) => x.id === id);
   const j = i + delta;
@@ -1155,31 +1201,69 @@ function modalTipos(titulo, alElegir, actual = null) {
   };
 }
 
-function elegirTipo(sistemaId) {
+// "+ Agregar": el usuario arma la estructura que necesite (no obliga a crear áreas ni sistemas)
+function menuAgregar(nivel, id) {
+  const op = (ico, t, sub) => `<span class="ico-op">${ico}</span><span class="op-tx"><b>${t}</b><small>${sub}</small></span>`;
+  const ops = [];
+  if (nivel === 'sitio') ops.push({ v: 'area', html: op(icono('area'), 'Área', 'Zona o sector de la planta (ej: Chancado, Sala de bombas)') });
+  ops.push({ v: 'sistema', html: op(icono('sistema'), 'Sistema', 'Accionamiento completo: motor → acople → reductor') });
+  ops.push({ v: 'equipo', html: op(icono('equipo'), 'Equipo', nivel === 'sitio' ? 'Directo en el sitio, sin área ni sistema' : 'Directo en esta área, sin sistema') });
+  modalOpciones('¿Qué quieres agregar?', ops, (v) => {
+    if (v === 'area') location.hash = `#/nuevo/areas/${id}`;
+    if (v === 'sistema') location.hash = `#/nuevo/sistemas/${nivel}~${id}`;
+    if (v === 'equipo') elegirTipo(nivel, id);
+  });
+}
+
+function elegirTipo(nivel, padreId) {
   modalTipos('¿Qué equipo vas a levantar?', async (t) => {
-    const id = await crearEquipo(sistemaId, t);
+    const id = await crearEquipo(nivel, padreId, t);
     location.hash = `#/equipo/${id}`;
   });
 }
 
-async function sugerirTag(sistemaId, tipo, excluir = null) {
-  const eqs = (await hijos('equipos', 'sistemaId', sistemaId)).filter((e) => e.id !== excluir);
+function sugerirTag(hermanos, tipo) {
   const pref = infoTipo(tipo).pref;
-  const n = eqs.filter((e) => e.tipo === tipo).length + 1;
+  const n = hermanos.filter((e) => e.tipo === tipo).length + 1;
   return `${pref}-${String(n).padStart(2, '0')}`;
 }
 
-async function crearEquipo(sistemaId, tipo, base = null) {
-  const eqs = await hijos('equipos', 'sistemaId', sistemaId);
+async function crearEquipo(nivel, padreId, tipo, base = null) {
+  const eqs = await equiposEn(nivel, padreId);
   const e = {
-    id: uid(), sistemaId, tipo,
-    tag: await sugerirTag(sistemaId, tipo),
+    id: uid(), sistemaId: '', areaId: '', sitioId: '', [CAMPO_PADRE[nivel]]: padreId, tipo,
+    tag: sugerirTag(eqs, tipo),
     orden: Math.max(0, ...eqs.map((x) => x.orden || 0)) + 1,
     marca: base?.marca || '', modelo: base?.modelo || '', serie: '', estado: base?.estado || 'Operativo',
     datos: base ? { ...base.datos } : {}, observaciones: '', eliminado: false,
   };
   await guardar('equipos', e);
   return e.id;
+}
+
+// Cambiar un equipo de lugar (ej: estaba directo en el área y ahora va dentro de un sistema)
+async function moverEquipoA(id) {
+  const e = await DB.get('equipos', id);
+  const sid = await sitioIdDe('equipos', e);
+  const [pn, pid] = padreEquipo(e);
+  const arbol = await arbolSitio(sid);
+  const ops = [];
+  const add = (n, i, html, clase) => { if (!(n === pn && i === pid)) ops.push({ v: `${n}|${i}`, html, clase }); };
+  add('sitio', sid, `${icono('sitio')} Directo en el sitio`, 'n0');
+  arbol.areas.forEach((a) => {
+    add('area', a.id, `${icono('area')} Área: ${esc(a.nombre)}`, 'n1');
+    a.sistemas.forEach((s) => add('sistema', s.id, `${icono('sistema')} Sistema: ${esc(s.nombre)}`, 'n2'));
+  });
+  arbol.sistemas.forEach((s) => add('sistema', s.id, `${icono('sistema')} Sistema: ${esc(s.nombre)}`, 'n1'));
+  modalOpciones(`Mover ${e.tag} a…`, ops, async (v) => {
+    const [n, i] = v.split('|');
+    const a = await DB.get('equipos', id);
+    a.sistemaId = ''; a.areaId = ''; a.sitioId = ''; a[CAMPO_PADRE[n]] = i;
+    a.orden = Math.max(0, ...(await equiposEn(n, i)).map((x) => x.orden || 0)) + 1;
+    await guardar('equipos', a);
+    toast(`${a.tag} movido ✓`);
+    render();
+  });
 }
 
 // Convierte los datos al cambiar el tipo (motor ⇄ motorreductor ⇄ reductor). Nada se borra.
@@ -1213,7 +1297,7 @@ async function cambiarTipo(id) {
     const actual = await DB.get('equipos', id);
     const viejoPref = infoTipo(actual.tipo).pref;
     actual.datos = convertirDatos(actual.datos, actual.tipo, nuevo);
-    if (new RegExp(`^${viejoPref}-\\d+$`).test(actual.tag)) actual.tag = await sugerirTag(actual.sistemaId, nuevo, id);
+    if (new RegExp(`^${viejoPref}-\\d+$`).test(actual.tag)) actual.tag = sugerirTag((await equiposEn(...padreEquipo(actual))).filter((x) => x.id !== id), nuevo);
     actual.tipo = nuevo;
     await guardar('equipos', actual);
     toast(`Ahora es ${infoTipo(nuevo).nombre} ✓`);
@@ -1226,7 +1310,7 @@ async function vistaEquipo(id) {
   if (!vivo(e)) { location.hash = '#/'; return; }
   const ed = puedeEditarSitio(sitio);
   const t = infoTipo(e.tipo);
-  cabecera(`${e.tag} · ${t.nombre}`, [area?.nombre, sistema?.nombre].filter(Boolean).join(' › '), `#/sistema/${e.sistemaId}`);
+  cabecera(`${e.tag} · ${t.nombre}`, [area?.nombre, sistema?.nombre].filter(Boolean).join(' › ') || sitio?.nombre || '', rutaNivel(...padreEquipo(e)));
   e.datos = e.datos || {};
   const otros = otrosDatos(e.tipo, e.datos);
   $('#app').innerHTML = `
@@ -1257,6 +1341,7 @@ async function vistaEquipo(id) {
         ${otros.map(([k, v]) => `<div class="campo"><span class="lbl">${esc(etiquetaCampo(k))}</span><div class="valor">${esc(v)}</div></div>`).join('')}</div></details>` : ''}
 
       <div class="acciones solo-edicion">
+        <button type="button" class="btn" id="btnMoverEq">↪ Mover a otro lugar</button>
         <button type="button" class="btn" id="btnDuplicar">Duplicar equipo</button>
         <button type="button" class="btn peligro" id="btnEliminar">Eliminar</button>
       </div>
@@ -1275,8 +1360,10 @@ async function vistaEquipo(id) {
       const el = $('[data-k]', c);
       if (el && $('.req', c)) c.classList.toggle('falta', !el.value.trim());
     });
+    const g = $('#guardado');
+    if (!g) return; // ya se cambió de pantalla (igual quedó guardado)
     $('#titulo').textContent = `${actual.tag} · ${t.nombre}`;
-    const g = $('#guardado'); g.classList.add('visible'); clearTimeout(g._t); g._t = setTimeout(() => g.classList.remove('visible'), 1200);
+    g.classList.add('visible'); clearTimeout(g._t); g._t = setTimeout(() => g.classList.remove('visible'), 1200);
   };
   const enMedios = (ev) => ev.target.closest('.fotos-panel');
   const guardarDeb = debounce(guardarEq, 600);
@@ -1284,16 +1371,17 @@ async function vistaEquipo(id) {
   form.addEventListener('change', (ev) => { if (!enMedios(ev)) guardarEq(); });
 
   $('#btnTipo').onclick = () => cambiarTipo(id);
+  $('#btnMoverEq').onclick = () => moverEquipoA(id);
   $('#btnEliminar').onclick = async () => {
     if (!confirm(`¿Eliminar ${e.tag}? Se ocultará para todos los técnicos.`)) return;
     const actual = await DB.get('equipos', id);
     actual.eliminado = true;
     await guardar('equipos', actual);
-    location.hash = `#/sistema/${e.sistemaId}`;
+    location.hash = rutaNivel(...padreEquipo(e));
   };
   $('#btnDuplicar').onclick = async () => {
     const actual = await DB.get('equipos', id);
-    const nuevo = await crearEquipo(actual.sistemaId, actual.tipo, actual);
+    const nuevo = await crearEquipo(...padreEquipo(actual), actual.tipo, actual);
     toast('Equipo duplicado (sin fotos ni N° de serie)');
     location.hash = `#/equipo/${nuevo}`;
   };
@@ -1373,11 +1461,14 @@ async function vistaForm(ent, id, padreId) {
   const rec = nuevo ? { datos: {} } : await DB.get(ent, id);
   if (!rec) { location.hash = '#/'; return; }
   rec.datos = rec.datos || {};
+  // Padre del registro nuevo: áreas → sitio; sistemas → área o sitio ("area~ID" / "sitio~ID")
+  let pNivel = ent === 'areas' ? 'sitio' : 'area', pId = padreId;
+  if (nuevo && ent === 'sistemas' && String(padreId).includes('~')) [pNivel, pId] = String(padreId).split('~');
   let ed;
-  if (nuevo) ed = def.padre ? await puedeEditarEnt(ENT_PADRE[def.padre], await DB.get(ENT_PADRE[def.padre], padreId)) : puedeCrearSitio();
+  if (nuevo) ed = def.padre ? await puedeEditarEnt(ENT_NIVEL[pNivel], await DB.get(ENT_NIVEL[pNivel], pId)) : puedeCrearSitio();
   else ed = await puedeEditarEnt(ent, rec);
   if (nuevo && !ed) { toast('No tienes permiso para agregar aquí'); history.back(); return; }
-  const volver = nuevo ? (def.padre ? `#/${RUTA_DE[ENT_PADRE[def.padre]]}/${padreId}` : '#/') : `#/${RUTA_DE[ent]}/${id}`;
+  const volver = nuevo ? (def.padre ? rutaNivel(pNivel, pId) : '#/') : `#/${RUTA_DE[ent]}/${id}`;
   cabecera(`${nuevo ? 'Nuevo' : (ed ? 'Editar' : 'Ver')} ${def.titulo.toLowerCase()}`, '', volver);
   $('#app').innerHTML = `<form id="fGen" class="formulario" autocomplete="off">
     <div class="panel"><div class="campos">
@@ -1395,7 +1486,8 @@ async function vistaForm(ent, id, padreId) {
     ev.preventDefault();
     const f = new FormData(ev.target);
     const r = nuevo ? { id: uid(), eliminado: false, datos: {} } : await DB.get(ent, id);
-    if (nuevo && def.padre) r[def.padre] = padreId;
+    if (nuevo && ent === 'areas') r.sitioId = pId;
+    if (nuevo && ent === 'sistemas') { r.areaId = pNivel === 'area' ? pId : ''; r.sitioId = pNivel === 'sitio' ? pId : ''; }
     if (nuevo && ent === 'sitios') { r.dueno = S.usuario.email; r.colaboradores = ''; }
     def.campos.forEach((c) => { r[c.k] = (f.get(c.k) || '').trim(); });
     if (def.plantilla) r.datos = { ...(r.datos || {}), ...leerDatos(ev.target) };
@@ -1406,14 +1498,15 @@ async function vistaForm(ent, id, padreId) {
   const del = $('#btnEliminarGen');
   if (del) {
     del.onclick = async () => {
-      const ent2 = { sitios: 'areas', areas: 'sistemas', sistemas: 'equipos' }[ent];
-      const campo = { sitios: 'sitioId', areas: 'areaId', sistemas: 'sistemaId' }[ent];
-      if ((await hijos(ent2, campo, id)).length) { toast('Primero elimina o mueve lo que tiene adentro.', 3500); return; }
+      const nv = RUTA_DE[ent];
+      const nSis = (await DB.all('sistemas')).filter((x) => vivo(x) && (ent === 'areas' ? x.areaId === id : ent === 'sitios' && !x.areaId && x.sitioId === id)).length;
+      const nHijos = (ent === 'sitios' ? (await hijos('areas', 'sitioId', id)).length : 0) + nSis + (await equiposEn(nv, id)).length;
+      if (nHijos) { toast('Primero elimina o mueve lo que tiene adentro.', 3500); return; }
       if (!confirm('¿Eliminar?')) return;
       const r = await DB.get(ent, id);
       r.eliminado = true;
       await guardar(ent, r);
-      location.hash = def.padre ? `#/${RUTA_DE[ENT_PADRE[def.padre]]}/${r[def.padre]}` : '#/';
+      location.hash = ent === 'sitios' ? '#/' : ent === 'areas' ? rutaNivel('sitio', r.sitioId) : rutaNivel(...padreSistema(r));
     };
   }
 }
@@ -1554,14 +1647,13 @@ async function vistaPapelera() {
     b.onclick = async () => {
       let [ent, id] = b.dataset.rest.split('|');
       let r = await DB.get(ent, id);
-      const PADRE = { areas: ['sitios', 'sitioId'], sistemas: ['areas', 'areaId'], equipos: ['sistemas', 'sistemaId'] };
+      const padre = (e, x) => (e === 'fotos' ? [nivelDe(x), padreDe(x)] : e === 'equipos' ? padreEquipo(x) : e === 'sistemas' ? padreSistema(x) : e === 'areas' ? ['sitio', x.sitioId] : null);
       // restaura también los contenedores eliminados
       while (r) {
         if (r.eliminado) { r.eliminado = false; await guardar(ent, r); }
-        if (ent === 'fotos') { ent = ENT_NIVEL[nivelDe(r)]; r = await DB.get(ent, padreDe(r)); continue; }
-        if (!PADRE[ent]) break;
-        const [pe, campo] = PADRE[ent];
-        r = await DB.get(pe, r[campo]); ent = pe;
+        const p = padre(ent, r);
+        if (!p) break;
+        ent = ENT_NIVEL[p[0]]; r = await DB.get(ent, p[1]);
       }
       toast('Restaurado ✓ (se aplica al sincronizar)');
       sincronizar({ silencioso: true });
@@ -1586,6 +1678,8 @@ async function vistaAjustes() {
     <div><b>Tipos de equipo cargados:</b> ${tiposDisponibles().length}</div>
     ${espacio ? `<div><b>Espacio en el teléfono:</b> ${espacio}</div>` : ''}
     <div class="nota">Versión ${esc(CONFIG.VERSION)}</div>
+    <h3 class="sub" style="margin-top:14px">Apariencia</h3>
+    <div class="temas">${TEMAS.map(([k, n]) => `<button class="tema-op t-${k} ${S.tema === k ? 'activa' : ''}" data-tema="${k}"><i></i>${n}</button>`).join('')}</div>
     <div class="acciones col">
       ${esAdmin() ? `<a class="btn primario" href="#/admin">👥 Usuarios y permisos${S.solicitudesPend ? ` (${S.solicitudesPend} pendientes)` : ''}</a>
         <a class="btn" href="#/papelera">🗑 Papelera (restaurar lo eliminado)</a>` : ''}
@@ -1594,6 +1688,7 @@ async function vistaAjustes() {
       <button class="btn" id="aLiberar">Liberar espacio (fotos y videos ya subidos)</button>
       <button class="btn peligro" id="aSalir">Cerrar sesión</button>
     </div></div>`;
+  $$('[data-tema]').forEach((b) => { b.onclick = () => { aplicarTema(b.dataset.tema); vistaAjustes(); }; });
   $('#aSync').onclick = () => sincronizar();
   $('#aFull').onclick = () => sincronizar({ completa: true });
   $('#aLiberar').onclick = async () => {
@@ -1648,6 +1743,16 @@ async function render() {
   }
 }
 
+const TEMAS = [['terreno', 'Terreno'], ['noche', 'Noche'], ['claro', 'Claro']];
+function aplicarTema(t) {
+  S.tema = TEMAS.some(([k]) => k === t) ? t : 'terreno';
+  document.body.classList.remove(...TEMAS.map(([k]) => 'tema-' + k));
+  document.body.classList.add('tema-' + S.tema);
+  const color = { terreno: '#0f2a44', noche: '#0b1220', claro: '#ffffff' }[S.tema];
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
+  try { localStorage.setItem('tema', S.tema); } catch (e) { }
+}
+
 function estadoRed() { $('#estadoRed').hidden = navigator.onLine; }
 
 function iniciarSesion() {
@@ -1658,6 +1763,9 @@ function iniciarSesion() {
 }
 
 async function arrancar() {
+  let t = 'terreno';
+  try { t = localStorage.getItem('tema') || t; } catch (e) { }
+  aplicarTema(t);
   S.apiUrl = urlDeConfig() || (await DB.meta('apiUrl')) || '';
   S.usuario = await DB.meta('usuario');
   if (S.usuario && !S.usuario.sesion) S.usuario = null; // datos de una versión anterior
