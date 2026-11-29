@@ -281,3 +281,6 @@ body.tema-noche .mapa .leaflet-tile-pane { filter: brightness(.75) contrast(1.1)
 .fila-ubicar { display: flex; gap: 8px; align-items: stretch; margin-bottom: 8px; }
 .fila-ubicar .tarjeta { margin-bottom: 0; }
 .fila-ubicar > .btn { flex: none; }
+.col-ubicar { display: flex; flex-direction: column; gap: 6px; flex: none; }
+.col-ubicar .btn { min-height: 0; flex: 1; padding: 0 12px; }
+#gridUbic .foto { border: 0; padding: 0; cursor: pointer; }

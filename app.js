@@ -1112,6 +1112,50 @@ async function elegirUbicacion(sitioId) {
   };
 }
 
+// Tomar la ubicación desde una foto: una foto del levantamiento que tenga GPS,
+// o un archivo de foto original del PC/teléfono (la ubicación se lee del archivo, la foto no se sube)
+async function ubicacionDesdeFoto(sitioId) {
+  const s = await DB.get('sitios', sitioId);
+  if (!puedeEditarSitio(s)) return toast('Este levantamiento está cerrado. Pide permiso al administrador.', 4000);
+  const conUbic = ((await fotosPorSitio())[sitioId] || []).filter((f) => !esVideo(f) && conGPS(f));
+  const fondo = document.createElement('div');
+  fondo.className = 'modal';
+  fondo.innerHTML = `<div class="hoja"><h3>📷 Ubicación desde una foto</h3>
+    <label class="btn primario ancho">📂 Elegir archivo de foto (PC o teléfono)<input id="inUbicFoto" type="file" accept="image/jpeg,image/*" hidden></label>
+    <p class="nota">Sirve con las fotos originales de la cámara (por ejemplo, copiadas del celular al PC). Solo se lee la ubicación; la foto no se agrega al levantamiento.</p>
+    <h3 class="seccion">Fotos del levantamiento con GPS <span>${conUbic.length}</span></h3>
+    ${conUbic.length ? `<div class="grid-fotos" id="gridUbic">${conUbic.map((f) => `<button class="foto" data-f="${f.id}"><div class="sin-local" data-remota="${f.id}">…</div>
+      <span class="etq">${esc(f.etiqueta)}<small>${esc(fecha(fechaDeMedio(f)))}</small></span></button>`).join('')}</div>`
+      : '<p class="nota">Ninguna foto de este levantamiento tiene GPS todavía.</p>'}
+    <button class="btn ancho" data-cerrar>Cancelar</button></div>`;
+  document.body.appendChild(fondo);
+  const cerrar = () => fondo.remove();
+  fondo.onclick = (ev) => { if (ev.target === fondo || ev.target.hasAttribute('data-cerrar')) cerrar(); };
+  const aplicar = async (lat, lng, origen) => {
+    if (!confirm(`¿Usar esta ubicación para el levantamiento?\n${(+lat).toFixed(5)}, ${(+lng).toFixed(5)} (${origen})`)) return;
+    const a = await DB.get('sitios', sitioId);
+    a.lat = (+lat).toFixed(6); a.lng = (+lng).toFixed(6);
+    await guardar('sitios', a);
+    cerrar(); toast('Ubicación guardada ✓'); render(); sincronizar({ silencioso: true });
+  };
+  $('#inUbicFoto', fondo).onchange = async (ev) => {
+    const file = ev.target.files[0];
+    ev.target.value = '';
+    if (!file) return;
+    const ex = await leerExif(file);
+    if (ex.lat === undefined) return toast('Esa foto no tiene ubicación GPS guardada. Prueba con la foto original de la cámara.', 6000);
+    aplicar(ex.lat, ex.lng, 'del archivo ' + file.name);
+  };
+  $$('[data-f]', fondo).forEach((b) => {
+    b.onclick = async () => { const f = await DB.get('fotos', b.dataset.f); aplicar(f.lat, f.lng, `foto ${f.etiqueta}`); };
+  });
+  for (const f of conUbic) {
+    const caja = $(`[data-remota="${f.id}"]`, fondo);
+    const data = await traerFoto(f);
+    if (caja && caja.isConnected) caja.outerHTML = data ? `<img src="${data}" alt="">` : '<div class="sin-local">Sin señal</div>';
+  }
+}
+
 async function vistaMapa() {
   cabecera('Mapa de levantamientos', 'Ubicación según GPS', '#/');
   const sitios = (await DB.all('sitios')).filter(vivo);
@@ -1127,7 +1171,7 @@ async function vistaMapa() {
     ${sinUbic.length ? `<h3 class="seccion">Sin ubicación <span>${sinUbic.length}</span></h3>
       <p class="nota">Las fotos cargadas antes de la versión 2.4 no tienen GPS. Ubícalos buscando el lugar o tocando el mapa.</p>
       ${sinUbic.map((s) => `<div class="fila-ubicar">${tarjeta(`#/sitio/${s.id}`, esc(s.nombre), esc(s.cliente), '', icono('sitio'))}
-        ${puedeEditarSitio(s) ? `<button class="btn" onclick="elegirUbicacion('${s.id}')">📍 Ubicar</button>` : ''}</div>`).join('')}` : ''}`;
+        ${puedeEditarSitio(s) ? `<div class="col-ubicar"><button class="btn" onclick="elegirUbicacion('${s.id}')">🗺 Mapa</button><button class="btn" onclick="ubicacionDesdeFoto('${s.id}')">📷 Foto</button></div>` : ''}</div>`).join('')}` : ''}`;
   crearMapa($('#mapaGeneral'), puntos, { alto: Math.max(320, Math.round(window.innerHeight * 0.6)) });
 }
 
@@ -1290,6 +1334,7 @@ async function vistaSitio(id) {
           <a href="${linkMaps(ubic.lat, ubic.lng)}" target="_blank" rel="noopener">Abrir en Google Maps</a></p>`
         : '<p class="nota">Aún sin ubicación. Se calcula sola con las fotos tomadas con la cámara de la app, o puedes marcarla en el mapa.</p>'}
       ${ed ? `<div class="acciones-fila"><button class="btn chico" onclick="elegirUbicacion('${id}')">🗺 Elegir en el mapa</button>
+        <button class="btn chico" onclick="ubicacionDesdeFoto('${id}')">📷 Desde una foto</button>
         <button class="btn chico" onclick="fijarUbicacion('${id}')">📍 Usar mi ubicación actual</button>
         ${ubic && ubic.fuente === 'manual' ? `<button class="btn chico" onclick="fijarUbicacion('${id}', true)">Usar la de las fotos</button>` : ''}</div>` : ''}
     </div>

@@ -1,6 +1,6 @@
 // Guarda la app en el teléfono para que abra sin señal.
 // Al cambiar archivos de la app, sube el número de versión para forzar la actualización.
-const CACHE = 'levantamientos-v2.4.1';
+const CACHE = 'levantamientos-v2.4.2';
 const ARCHIVOS = ['./', './index.html', './styles.css', './app.js', './reporte.js', './leaflet.js', './leaflet.css', './jspdf.umd.min.js', './jszip.min.js', './db.js', './config.js', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
