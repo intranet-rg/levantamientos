@@ -275,3 +275,9 @@ body.tema-terreno .hero:has(.portada) { border-top: 0; }
 .leaflet-popup-content a { font-weight: 700; }
 body.tema-noche .mapa .leaflet-tile-pane { filter: brightness(.75) contrast(1.1); }
 .leaflet-container svg { width: auto; height: auto; max-width: none; }
+.hoja-mapa { max-width: 720px; }
+.hoja-mapa .mapa { margin-top: 8px; }
+.res-bus .opcion { font-size: 14px; font-weight: 500; }
+.fila-ubicar { display: flex; gap: 8px; align-items: stretch; margin-bottom: 8px; }
+.fila-ubicar .tarjeta { margin-bottom: 0; }
+.fila-ubicar > .btn { flex: none; }

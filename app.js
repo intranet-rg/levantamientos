@@ -1052,6 +1052,66 @@ async function fijarUbicacion(sitioId, quitar = false) {
   render();
 }
 
+// Ubicar un levantamiento a mano: buscando la dirección o tocando el mapa (sirve también desde el PC)
+async function elegirUbicacion(sitioId) {
+  const s = await DB.get('sitios', sitioId);
+  if (!puedeEditarSitio(s)) return toast('Este levantamiento está cerrado. Pide permiso al administrador.', 4000);
+  if (!navigator.onLine || !window.L) return toast('Necesitas señal para usar el mapa');
+  const fondo = document.createElement('div');
+  fondo.className = 'modal';
+  fondo.innerHTML = `<div class="hoja hoja-mapa"><h3>📍 Ubicar: ${esc(s.nombre)}</h3>
+    <div class="fila-add"><div class="ctrl"><input id="busUbic" value="${esc(s.ubicacion || '')}" placeholder="Buscar lugar o dirección (ej: Salar de Atacama)"></div>
+      <button class="btn" id="btnBus">Buscar</button></div>
+    <div id="resBus" class="res-bus"></div>
+    <div id="mapaPick" class="mapa"></div>
+    <p class="nota">Toca el mapa para marcar el lugar exacto. Puedes acercar con + o con dos dedos.</p>
+    <div class="acciones"><button class="btn primario" id="okUbic" disabled>Guardar ubicación</button><button class="btn" data-cerrar>Cancelar</button></div></div>`;
+  document.body.appendChild(fondo);
+  const porSitio = await fotosPorSitio();
+  const ini = ubicacionSitio(s, porSitio[sitioId]);
+  const el = $('#mapaPick', fondo);
+  el.style.height = Math.min(360, Math.round(window.innerHeight * 0.45)) + 'px';
+  const m = L.map(el);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(m);
+  let punto = null, mk = null;
+  const marcar = (lat, lng, zoom) => {
+    punto = { lat, lng };
+    if (mk) mk.setLatLng([lat, lng]);
+    else mk = L.circleMarker([lat, lng], { radius: 11, color: '#fff', weight: 3, fillColor: '#f59e0b', fillOpacity: 1 }).addTo(m);
+    if (zoom) m.setView([lat, lng], zoom);
+    $('#okUbic', fondo).disabled = false;
+  };
+  if (ini) marcar(ini.lat, ini.lng, 14); else m.setView([-33.45, -70.66], 4);
+  setTimeout(() => m.invalidateSize(), 250);
+  m.on('click', (ev) => marcar(ev.latlng.lat, ev.latlng.lng));
+  const buscar = async () => {
+    const q = $('#busUbic', fondo).value.trim();
+    if (!q) return;
+    const res = $('#resBus', fondo);
+    res.innerHTML = '<p class="nota">Buscando…</p>';
+    try {
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=es&q=${encodeURIComponent(q)}`);
+      const l = await r.json();
+      res.innerHTML = l.length ? l.map((x, i) => `<button class="opcion" data-i="${i}">${esc(x.display_name)}</button>`).join('') : '<p class="nota">Sin resultados. Prueba con otro nombre o marca el punto en el mapa.</p>';
+      $$('[data-i]', res).forEach((b) => { b.onclick = () => { const x = l[+b.dataset.i]; marcar(+x.lat, +x.lon, 13); res.innerHTML = ''; }; });
+    } catch (e) { res.innerHTML = '<p class="nota">No se pudo buscar. Marca el punto tocando el mapa.</p>'; }
+  };
+  $('#btnBus', fondo).onclick = buscar;
+  $('#busUbic', fondo).onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); buscar(); } };
+  const cerrar = () => { m.remove(); fondo.remove(); };
+  fondo.onclick = (ev) => { if (ev.target === fondo || ev.target.hasAttribute('data-cerrar')) cerrar(); };
+  $('#okUbic', fondo).onclick = async () => {
+    if (!punto) return;
+    const a = await DB.get('sitios', sitioId);
+    a.lat = punto.lat.toFixed(6); a.lng = punto.lng.toFixed(6);
+    await guardar('sitios', a);
+    cerrar();
+    toast('Ubicación guardada ✓');
+    render();
+    sincronizar({ silencioso: true });
+  };
+}
+
 async function vistaMapa() {
   cabecera('Mapa de levantamientos', 'Ubicación según GPS', '#/');
   const sitios = (await DB.all('sitios')).filter(vivo);
@@ -1064,7 +1124,10 @@ async function vistaMapa() {
   });
   $('#app').innerHTML = `<div class="panel mapa-panel"><div id="mapaGeneral" class="mapa"></div></div>
     <p class="nota">${puntos.length} levantamiento(s) en el mapa. La ubicación sale del GPS de las fotos tomadas con la cámara de la app, o de la que fijó el responsable.</p>
-    ${sinUbic.length ? `<h3 class="seccion">Sin ubicación <span>${sinUbic.length}</span></h3>${sinUbic.map((s) => tarjeta(`#/sitio/${s.id}`, esc(s.nombre), esc(s.cliente), '', icono('sitio'))).join('')}` : ''}`;
+    ${sinUbic.length ? `<h3 class="seccion">Sin ubicación <span>${sinUbic.length}</span></h3>
+      <p class="nota">Las fotos cargadas antes de la versión 2.4 no tienen GPS. Ubícalos buscando el lugar o tocando el mapa.</p>
+      ${sinUbic.map((s) => `<div class="fila-ubicar">${tarjeta(`#/sitio/${s.id}`, esc(s.nombre), esc(s.cliente), '', icono('sitio'))}
+        ${puedeEditarSitio(s) ? `<button class="btn" onclick="elegirUbicacion('${s.id}')">📍 Ubicar</button>` : ''}</div>`).join('')}` : ''}`;
   crearMapa($('#mapaGeneral'), puntos, { alto: Math.max(320, Math.round(window.innerHeight * 0.6)) });
 }
 
@@ -1225,8 +1288,9 @@ async function vistaSitio(id) {
       ${ubic ? `<div id="mapaSitio" class="mapa"></div>
         <p class="nota">${ubic.lat.toFixed(5)}, ${ubic.lng.toFixed(5)} · ${ubic.fuente === 'manual' ? 'fijada por el responsable' : `según el GPS de ${ubic.n} foto(s)`} ·
           <a href="${linkMaps(ubic.lat, ubic.lng)}" target="_blank" rel="noopener">Abrir en Google Maps</a></p>`
-        : '<p class="nota">Aún sin ubicación. Se calcula sola con las fotos tomadas con la cámara de la app (con permiso de ubicación), o puedes fijarla con tu GPS.</p>'}
-      ${ed ? `<div class="acciones-fila"><button class="btn chico" onclick="fijarUbicacion('${id}')">📍 Fijar con mi ubicación actual</button>
+        : '<p class="nota">Aún sin ubicación. Se calcula sola con las fotos tomadas con la cámara de la app, o puedes marcarla en el mapa.</p>'}
+      ${ed ? `<div class="acciones-fila"><button class="btn chico" onclick="elegirUbicacion('${id}')">🗺 Elegir en el mapa</button>
+        <button class="btn chico" onclick="fijarUbicacion('${id}')">📍 Usar mi ubicación actual</button>
         ${ubic && ubic.fuente === 'manual' ? `<button class="btn chico" onclick="fijarUbicacion('${id}', true)">Usar la de las fotos</button>` : ''}</div>` : ''}
     </div>
     ${panelEquipoTrabajo(sitio)}
