@@ -1526,8 +1526,29 @@ async function vistaAdmin() {
       </form>
       <p class="nota"><b>Administrador:</b> ve y edita todo, gestiona usuarios. <b>Técnico:</b> crea sus levantamientos y los edita; ve los de otros en solo lectura. <b>Solo lectura:</b> ve todo, no crea; puede editar solo donde lo agreguen como colaborador.<br>Solo entran los correos de esta lista con "Puede entrar". Cualquier otro correo, aunque sea @${esc(CONFIG.DOMINIO)}, no puede ingresar.</p>
     </div>
+    <div class="panel">
+      <h3 class="sub">⏱ Plazo de edición por defecto</h3>
+      <p class="nota">Tiempo que tiene un técnico para modificar su levantamiento desde que lo crea. Después queda cerrado y necesita tu permiso.</p>
+      <div class="fila-add">
+        <div class="ctrl"><input id="cfgHoras" type="number" min="1" max="2160" inputmode="numeric" value="${S.cfg.horasEdicion || 48}"><span class="unidad">horas</span></div>
+        <button class="btn primario" id="cfgGuardar">Guardar</button>
+      </div>
+      <div class="chips" style="margin-top:8px">${[[24, '1 día'], [48, '2 días'], [72, '3 días'], [168, '1 semana']].map(([h, t]) => `<button type="button" class="chip" data-h="${h}">${t}</button>`).join('')}</div>
+      <p class="nota">El cambio se aplica a todos los levantamientos (también a los ya creados), contando desde su fecha de creación.</p>
+    </div>
     <div id="listaSol"></div>
     <div id="listaUsr"><p class="vacio">Cargando…</p></div>`;
+  $$('[data-h]').forEach((b) => { b.onclick = () => { $('#cfgHoras').value = b.dataset.h; }; });
+  $('#cfgGuardar').onclick = async () => {
+    const h = Math.round(Number($('#cfgHoras').value));
+    if (!(h >= 1 && h <= 2160)) return toast('Escribe un plazo entre 1 y 2160 horas (90 días)');
+    if (!confirm(`¿Cambiar el plazo de edición a ${h} horas (${(h / 24).toFixed(h % 24 ? 1 : 0)} días) para todos los levantamientos?`)) return;
+    try {
+      const r = await api('configurar', { horasEdicion: h });
+      S.cfg = r.config; await DB.setMeta('cfg', S.cfg);
+      toast(`Plazo de edición: ${h} horas ✓`);
+    } catch (e) { toast(e.message, 5000); }
+  };
   const pintarSol = (r) => {
     S.solicitudesPend = r.solicitudes.length;
     $('#listaSol').innerHTML = r.solicitudes.length ? `<h3 class="seccion">Solicitudes de permiso de edición <span>${r.solicitudes.length}</span></h3>` +
