@@ -2065,56 +2065,92 @@ async function vistaAdmin() {
   try { pintar(await api('usuarios')); pintarSol(await api('solicitudes')); } catch (e) { $('#listaUsr').innerHTML = `<p class="vacio">${esc(e.message)}</p>`; }
 }
 
-// Papelera: lo eliminado nunca se borra del servidor; el administrador lo puede restaurar
+// Papelera ordenada por levantamiento: restaurar todo, o solo una parte (área, sistema, equipo o fotos)
 async function vistaPapelera() {
   if (!esAdmin()) { location.hash = '#/'; return; }
   cabecera('Papelera', 'Restaurar lo eliminado', '#/ajustes');
   const T = {};
   for (const e of ['sitios', 'areas', 'sistemas', 'equipos', 'fotos']) T[e] = Object.fromEntries((await DB.all(e)).map((r) => [r.id, r]));
-  const nombre = (ent, r) => (ent === 'equipos' ? `${r.tag} · ${infoTipo(r.tipo).nombre}` : ent === 'fotos' ? `${esVideo(r) ? 'Video' : 'Foto'} · ${r.etiqueta}` : ent === 'sitios' ? `${r.cliente} - ${r.nombre}` : r.nombre);
-  const ruta = async (ent, r) => {
-    const sid = await sitioIdDe(ent, r); const si = T.sitios[sid];
-    return si ? `${si.cliente} - ${si.nombre}` : '';
-  };
-  const ICON = { sitios: '📍 Sitio', areas: '▸ Área', sistemas: '▸ Sistema', equipos: '⚙️ Equipo', fotos: '🖼' };
-  const items = [];
-  // Solo se listan los elementos "raíz": lo que se eliminó junto con su contenedor va incluido en él
   const padreRec = (e, r) => (e === 'areas' ? ['sitios', r.sitioId] : e === 'sistemas' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreSistema(r))
     : e === 'equipos' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(r)) : e === 'fotos' ? [ENT_NIVEL[nivelDe(r)], padreDe(r)] : null);
-  const nDentro = {};
-  for (const ent of Object.keys(T)) for (const r of Object.values(T[ent])) {
-    if (!r.eliminado) continue;
-    const pr = padreRec(ent, r); const p = pr && T[pr[0]][pr[1]];
-    if (p && p.eliminado && p.actualizadoEn === r.actualizadoEn) { const k = pr[0] + '|' + pr[1]; nDentro[k] = (nDentro[k] || 0) + 1; continue; }
-    items.push({ ent, r, donde: ent === 'sitios' ? '' : await ruta(ent, r) });
+  // hijos de cada registro y sitio al que pertenece
+  const hijosDe = {};
+  const sitioDe = (e, r, prof = 0) => { if (e === 'sitios') return r.id; const p = padreRec(e, r); const pr = p && T[p[0]][p[1]]; return pr && prof < 6 ? sitioDe(p[0], pr, prof + 1) : null; };
+  for (const e of ['areas', 'sistemas', 'equipos', 'fotos']) for (const r of Object.values(T[e])) {
+    const p = padreRec(e, r); if (!p) continue;
+    (hijosDe[p[0] + '|' + p[1]] = hijosDe[p[0] + '|' + p[1]] || []).push([e, r]);
   }
-  items.sort((a, b) => String(b.r.actualizadoEn).localeCompare(String(a.r.actualizadoEn)));
-  $('#app').innerHTML = `<p class="nota">Nada de lo que se elimina en la app se pierde: queda aquí (y los archivos en la carpeta "_Eliminados" de Drive). Al restaurar algo, también se restaura lo que lo contiene.</p>
-    ${items.length ? items.slice(0, 300).map((x) => `<div class="panel usr">
-      <div class="t1">${ICON[x.ent]} ${esc(nombre(x.ent, x.r))}</div>
-      <div class="t2">${esc(x.donde)}${x.donde ? ' · ' : ''}${nDentro[x.ent + '|' + x.r.id] ? `con contenido · ` : ''}eliminado por ${esc(x.r.actualizadoPor || '—')} el ${fecha(x.r.actualizadoEn)}</div>
-      <div class="fila-add"><button class="btn primario" data-rest="${x.ent}|${x.r.id}">↩ Restaurar</button></div></div>`).join('')
-      : '<p class="vacio">La papelera está vacía.</p>'}`;
+  const memo = {};
+  const relevante = (e, r) => { const k = e + '|' + r.id; if (k in memo) return memo[k]; memo[k] = false;
+    return (memo[k] = !!r.eliminado || (hijosDe[k] || []).some(([e2, r2]) => relevante(e2, r2))); };
+  const grupos = Object.values(T.sitios).filter((s) => relevante('sitios', s))
+    .sort((a, b) => Number(!!b.eliminado) - Number(!!a.eliminado) || String(a.nombre).localeCompare(String(b.nombre)));
+  const contar = (e0, r0) => { const c = { areas: 0, sistemas: 0, equipos: 0, fotos: 0 };
+    const rec = (e, r) => (hijosDe[e + '|' + r.id] || []).forEach(([e2, r2]) => { if (r2.eliminado) c[e2]++; rec(e2, r2); }); rec(e0, r0); return c; };
+  const ICO = { areas: icono('area'), sistemas: icono('sistema') };
+  const nombreDeRec = (e, r) => (e === 'equipos' ? `${r.tag} · ${infoTipo(r.tipo).nombre}` : e === 'fotos' ? `${esVideo(r) ? '🎥 Video' : '📷 Foto'} · ${r.etiqueta}` : r.nombre);
+  const quien = (r) => `eliminado por ${esc(r.actualizadoPor || '—')} el ${fecha(r.actualizadoEn)}`;
+  const nodo = (e, r) => {
+    if (!relevante(e, r)) return '';
+    const k = e + '|' + r.id;
+    const kids = (hijosDe[k] || []).filter(([e2]) => e2 !== 'fotos');
+    const fotosDel = (hijosDe[k] || []).filter(([e2, r2]) => e2 === 'fotos' && r2.eliminado);
+    const ico = e === 'equipos' ? chipTipo(r.tipo) : ICO[e] || '';
+    const cab = `<div class="pap-fila ${r.eliminado ? 'del' : 'activo'}">${ico}<div class="pap-tx"><b>${esc(nombreDeRec(e, r))}</b>
+        <small>${r.eliminado ? quien(r) : 'activo · contiene elementos eliminados'}</small></div>
+        ${r.eliminado ? `<button class="btn chico" data-rest="${k}">↩ Restaurar</button>` : ''}</div>`;
+    const fotos = fotosDel.length ? `<details class="pap-fotos"><summary>📷 ${fotosDel.length} foto(s)/video(s) eliminados
+        <button class="btn chico" data-rest-fotos="${k}">↩ Restaurar ${fotosDel.length > 1 ? 'todas' : ''}</button></summary>
+        ${fotosDel.map(([, f]) => `<div class="pap-fila del">${esc(nombreDeRec('fotos', f))}<small>${esc(fecha(fechaDeMedio(f)))} · ${quien(f)}</small>
+          <button class="btn chico" data-rest="fotos|${f.id}">↩</button></div>`).join('')}</details>` : '';
+    return `<div class="pap-nodo">${cab}<div class="pap-hijos">${fotos}${kids.map(([e2, r2]) => nodo(e2, r2)).join('')}</div></div>`;
+  };
+  $('#app').innerHTML = `<p class="nota">Nada de lo que se elimina se pierde. Está ordenado por levantamiento: puedes restaurarlo todo, o abrirlo y restaurar solo un área, sistema, equipo o foto. Al restaurar algo, también vuelve lo que lo contiene y lo que se eliminó junto con él.</p>
+    ${grupos.length ? grupos.map((s) => {
+      const c = contar('sitios', s);
+      const resumen = [['areas', 'área(s)'], ['sistemas', 'sistema(s)'], ['equipos', 'equipo(s)'], ['fotos', 'foto(s)']].filter(([e]) => c[e]).map(([e, t]) => `${c[e]} ${t}`).join(' · ');
+      return `<details class="panel pap-grupo">
+        <summary><div class="pap-cab">${icono('sitio')}<div class="pap-tx"><b>${esc(s.nombre)}</b><small>${esc(s.cliente)}</small>
+          <small>${s.eliminado ? '<span class="rol r-pend">Levantamiento eliminado</span> ' + quien(s) : '<span class="rol r-lect">Activo</span>'}${resumen ? ' · ' + resumen : ''}</small></div></div>
+          <div class="pap-acc"><button class="btn primario chico" data-rest-todo="${s.id}">↩ Restaurar todo</button><span class="pap-ver">Ver detalle ▾</span></div></summary>
+        <div class="pap-arbol">${s.eliminado ? nodo('sitios', s) : nodoContenido(s)}</div>
+      </details>`;
+    }).join('') : '<p class="vacio">La papelera está vacía.</p>'}`;
+  function nodoContenido(s) { // sitio activo: muestra directamente lo eliminado adentro
+    return nodo('sitios', s).replace(/^<div class="pap-nodo">/, '<div class="pap-nodo sin-cab">');
+  }
+
+  const restaurar = async (ent, id, { conTodo = false } = {}) => {
+    let r = T[ent][id];
+    const ts = r.actualizadoEn;
+    let n = 0;
+    const lista = conTodo ? (await descendientes(ent, id)).filter(([, x]) => x.eliminado)
+      : ent === 'fotos' ? [] : (await descendientes(ent, id)).filter(([, x]) => x.eliminado && x.actualizadoEn === ts);
+    for (const [e, x] of lista) { x.eliminado = false; await guardar(e, x); n++; }
+    // también los contenedores, para que se vea
+    let e = ent;
+    while (r) {
+      if (r.eliminado) { r.eliminado = false; await guardar(e, r); n++; }
+      const p = padreRec(e, r); if (!p) break;
+      e = p[0]; r = await DB.get(p[0], p[1]);
+    }
+    return n;
+  };
+  const fin = (n) => { toast(`Restaurado ✓ (${n} elemento${n === 1 ? '' : 's'}) · se aplica al sincronizar`, 3500); sincronizar({ silencioso: true }); vistaPapelera(); };
+  $$('[data-rest-todo]').forEach((b) => {
+    b.onclick = async (ev) => { ev.preventDefault(); ev.stopPropagation();
+      const s = T.sitios[b.dataset.restTodo];
+      if (!confirm(`¿Restaurar TODO lo eliminado de "${s.nombre}"?`)) return;
+      fin(await restaurar('sitios', s.id, { conTodo: true })); };
+  });
   $$('[data-rest]').forEach((b) => {
-    b.onclick = async () => {
-      let [ent, id] = b.dataset.rest.split('|');
-      let r = await DB.get(ent, id);
-      // lo que se eliminó junto con este elemento (mismo momento) también vuelve
-      const ts = r.actualizadoEn;
-      const junto = ent === 'fotos' ? [] : (await descendientes(ent, id)).filter(([, x]) => x.eliminado && x.actualizadoEn === ts);
-      for (const [e, x] of junto) { x.eliminado = false; await guardar(e, x); }
-      const padre = (e, x) => (e === 'fotos' ? [nivelDe(x), padreDe(x)] : e === 'equipos' ? padreEquipo(x) : e === 'sistemas' ? padreSistema(x) : e === 'areas' ? ['sitio', x.sitioId] : null);
-      // restaura también los contenedores eliminados
-      while (r) {
-        if (r.eliminado) { r.eliminado = false; await guardar(ent, r); }
-        const p = padre(ent, r);
-        if (!p) break;
-        ent = ENT_NIVEL[p[0]]; r = await DB.get(ent, p[1]);
-      }
-      toast(`Restaurado ✓${junto.length ? ` con ${junto.length} elemento(s) adentro` : ''} (se aplica al sincronizar)`, 3500);
-      sincronizar({ silencioso: true });
-      vistaPapelera();
-    };
+    b.onclick = async (ev) => { ev.preventDefault(); const [e, id] = b.dataset.rest.split('|'); fin(await restaurar(e, id)); };
+  });
+  $$('[data-rest-fotos]').forEach((b) => {
+    b.onclick = async (ev) => { ev.preventDefault(); ev.stopPropagation();
+      const k = b.dataset.restFotos; let n = 0;
+      for (const [, f] of (hijosDe[k] || []).filter(([e, r]) => e === 'fotos' && r.eliminado)) n += await restaurar('fotos', f.id);
+      fin(n); };
   });
 }
 

@@ -354,3 +354,23 @@ body.tema-noche .chips-sitio .c-v { color: #86efac; } body.tema-noche .chips-sit
 body.tema-noche .anillo { background: conic-gradient(var(--c) calc(var(--p) * 1%), #22304a 0); }
 .zona-peligro { border-color: #f1c4c4; }
 body.tema-noche .zona-peligro { border-color: #5b2330; }
+
+/* papelera por levantamiento */
+.pap-grupo { padding: 0; overflow: hidden; }
+.pap-grupo > summary { list-style: none; padding: 12px; cursor: pointer; }
+.pap-grupo > summary::-webkit-details-marker { display: none; }
+.pap-cab { display: flex; gap: 10px; align-items: center; }
+.pap-tx { flex: 1; min-width: 0; } .pap-tx b { display: block; } .pap-tx small { display: block; color: var(--suave); font-size: 12px; }
+.pap-acc { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+.pap-acc .btn.chico, .pap-fila .btn.chico, .pap-fotos .btn.chico { margin-top: 0; }
+.pap-ver { font-size: 13px; color: var(--suave); font-weight: 700; }
+.pap-grupo[open] .pap-ver { visibility: hidden; }
+.pap-arbol { border-top: 1px solid var(--borde); padding: 8px 12px 12px; }
+.pap-fila { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--borde); font-size: 14px; }
+.pap-fila.activo { opacity: .7; } .pap-fila.del b { text-decoration: line-through; text-decoration-color: rgba(185,28,28,.5); }
+.pap-fila small { color: var(--suave); font-size: 11px; flex: 1; }
+.pap-hijos { padding-left: 16px; border-left: 2px solid var(--borde); margin-left: 12px; }
+.pap-nodo.sin-cab > .pap-fila { display: none; }
+.pap-nodo.sin-cab > .pap-hijos { padding-left: 0; border-left: 0; margin-left: 0; }
+.pap-fotos summary { padding: 8px 0; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.pap-fotos .pap-fila { font-size: 13px; }
