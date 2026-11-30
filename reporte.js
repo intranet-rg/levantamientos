@@ -67,6 +67,26 @@ async function logoData() {
   } catch (e) { return null; }
 }
 
+/* ===================== Descarga previa de fotos (en paralelo) ===================== */
+// Las fotos que no están en este equipo se traen de Drive de a 4 a la vez (mucho más rápido que una por una)
+async function prepararFotos(lista, prog, cancel) {
+  const faltan = [];
+  for (const f of lista) if (!esVideo(f) && f.driveId && !(await fotoLocal(f))) faltan.push(f);
+  if (!faltan.length || !navigator.onLine) return 0;
+  let i = 0, hechas = 0, fallidas = 0;
+  prog({ fase: 'Descargando fotos de Drive', n: 0, total: faltan.length });
+  const trabajador = async () => {
+    while (i < faltan.length) {
+      if (cancel.v) throw new Error('Cancelado');
+      const f = faltan[i++];
+      if (!(await traerFoto(f))) fallidas++;
+      prog({ fase: 'Descargando fotos de Drive', n: ++hechas, total: faltan.length });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, faltan.length) }, trabajador));
+  return fallidas;
+}
+
 /* ===================== PDF ===================== */
 
 async function generarPDF(d, opc, prog) {
@@ -146,7 +166,8 @@ async function generarPDF(d, opc, prog) {
         for (let j = 0; j < cols && i + j < fotos.length; j++) {
           const f = fotos[i + j];
           const x = M + j * (cw + gap);
-          prog(`Agregando fotos al PDF ${++hechas}/${d.nFotos}…`);
+          if (opc.cancel && opc.cancel.v) throw new Error('Cancelado');
+          prog({ fase: 'Armando el PDF', n: ++hechas, total: d.nFotos });
           doc.setFillColor(...C.gris); doc.rect(x, y, cw, ch, 'F');
           let src = await fotoLocal(f);
           if (!src && navigator.onLine) src = await traerFoto(f);
@@ -351,7 +372,8 @@ async function generarZIP(d, opc, prog, pdf) {
     const k = carpeta + '/' + nombre;
     cont[k] = (cont[k] || 0) + 1;
     const ruta = `${k}_${n2(cont[k])}${extDe(f)}`;
-    prog(`Preparando archivo ${++i}/${total}…`);
+    if (opc.cancel && opc.cancel.v) throw new Error('Cancelado');
+    prog({ fase: 'Agregando archivos al ZIP', n: ++i, total });
     if (esVideo(f)) {
       const b = await DB.get('blobs', f.id);
       let blob = b && b.blob;
@@ -392,7 +414,7 @@ async function generarZIP(d, opc, prog, pdf) {
   if (pdf) zip.file(`${raiz}/Informe ${raiz}.pdf`, pdf);
   if (videosFuera.length) zip.file(`${raiz}/Videos (enlaces Drive).txt`, 'Videos no incluidos en el ZIP (ver en Drive):\r\n\r\n' + videosFuera.join('\r\n'));
   if (faltan.length) zip.file(`${raiz}/FALTANTES.txt`, 'Fotos que no se pudieron descargar (sin señal o aún no subidas):\r\n\r\n' + faltan.join('\r\n'));
-  const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' }, (m) => prog(`Armando ZIP ${Math.round(m.percent)}%…`));
+  const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' }, (m) => prog({ fase: 'Comprimiendo el ZIP', n: Math.round(m.percent), total: 100, sinCuenta: true }));
   return { blob, faltan: faltan.length };
 }
 
@@ -464,8 +486,11 @@ async function vistaReporte(sitioId) {
   cabecera('Informe y fotos', sitio.nombre, `#/sitio/${sitioId}`);
   const areas = (await hijos('areas', 'sitioId', sitioId)).sort((a, b) => a.nombre.localeCompare(b.nombre));
   $('#app').innerHTML = `
+    <div id="progreso" class="progreso" hidden></div>
+    <div id="resultados"></div>
     <div class="panel">
       <h3 class="sub">Informe PDF del levantamiento</h3>
+      <p class="nota" id="infoFotos"></p>
       <p class="nota">Resumen ordenado con datos, observaciones y fotos de cada área, sistema y equipo, listo para enviar.</p>
       <label class="campo"><span class="lbl">Alcance</span><div class="ctrl"><select id="rArea"><option value="">Todo el levantamiento</option>${areas.map((a) => `<option value="${a.id}">Solo área: ${esc(a.nombre)}</option>`).join('')}</select></div></label>
       <label class="check"><input type="checkbox" id="rFotos" checked> Incluir fotos en el PDF</label>
@@ -481,12 +506,45 @@ async function vistaReporte(sitioId) {
       <label class="check"><input type="checkbox" id="zVid"> Incluir videos (puede pesar mucho; si no, van como enlaces a Drive)</label>
       <button class="btn primario ancho" id="btnZip">🗂 Descargar ZIP de fotos</button>
     </div>
-    <div id="progreso" class="progreso" hidden></div>
-    <div id="resultados"></div>`;
-  const prog = (t) => { const p = $('#progreso'); if (p) { p.hidden = false; p.textContent = t; } };
-  const opc = () => ({ fotos: $('#rFotos').checked, cols: Number($('#rCols').value), otros: $('#rOtros').checked, videos: $('#zVid').checked });
+    `;
+  // Panel de avance: fase, barra, cantidad y tiempo estimado restante
+  const cancel = { v: false };
+  let fase = '', t0 = 0;
+  const tiempo = (seg) => (seg < 45 ? 'menos de 1 minuto' : seg < 90 ? 'cerca de 1 minuto' : `unos ${Math.round(seg / 60)} minutos`);
+  const prog = (x) => {
+    const p = $('#progreso');
+    if (!p) return;
+    p.hidden = false;
+    if (typeof x === 'string') { p.innerHTML = `<b>${esc(x)}</b>`; return; }
+    if (x.fase !== fase) { fase = x.fase; t0 = Date.now(); }
+    const pct = x.total ? Math.min(100, Math.round((x.n / x.total) * 100)) : 0;
+    const seg = (Date.now() - t0) / 1000;
+    const resto = x.n >= 3 && seg > 1.5 ? (seg / x.n) * (x.total - x.n) : null;
+    p.innerHTML = `<div class="prog-fila"><b>${esc(x.fase)}…</b><span>${pct}%</span></div>
+      <div class="prog"><i style="width:${pct}%"></i></div>
+      <div class="prog-fila"><small>${x.sinCuenta ? '' : `${x.n} de ${x.total}`}${resto !== null && x.n < x.total ? ` · faltan ${tiempo(resto)}` : ''}</small>
+        <button class="btn chico" id="btnCancelar">Cancelar</button></div>
+      <small class="nota-mini">No cierres esta pantalla mientras se genera.</small>`;
+    $('#btnCancelar').onclick = () => { cancel.v = true; p.innerHTML = '<b>Cancelando…</b>'; };
+  };
+  // Aviso previo: cuántas fotos hay que descargar y cuánto podría demorar
+  (async () => {
+    const d = await datosInforme(sitioId, '');
+    let faltan = 0;
+    for (const f of d.todos) if (!esVideo(f) && f.driveId && !(await fotoLocal(f))) faltan++;
+    const el = $('#infoFotos');
+    if (el) el.innerHTML = `${d.nFotos} foto(s) en total.` + (faltan ? ` <b>${faltan} están en Drive y se descargarán primero</b> (aprox. ${tiempo(faltan * 0.8)} con buena señal).` : ' Todas están en este equipo, el PDF sale rápido.');
+  })();
+  const opc = () => ({ fotos: $('#rFotos').checked, cols: Number($('#rCols').value), otros: $('#rOtros').checked, videos: $('#zVid').checked, cancel });
   const nombreBase = () => limpiarN(`Levantamiento ${sitio.cliente} ${sitio.nombre} ${new Date().toISOString().slice(0, 10)}`);
-  const ocupado = (si) => { ['#btnPdf', '#btnZip'].forEach((b) => { $(b).disabled = si; }); };
+  const ocupado = (si) => {
+    ['#btnPdf', '#btnZip'].forEach((b) => { $(b).disabled = si; });
+    if (si) { cancel.v = false; fase = ''; $('#progreso').hidden = false; window.scrollTo({ top: 0, behavior: 'smooth' }); }
+  };
+  const terminar = (e) => {
+    console.error(e);
+    prog(e.message === 'Cancelado' ? 'Cancelado. Las fotos que alcanzaron a descargarse quedan guardadas, la próxima vez será más rápido.' : 'Error: ' + e.message);
+  };
   const avisoFaltantes = async (d) => {
     if (navigator.onLine) return true;
     let sin = 0;
@@ -499,10 +557,11 @@ async function vistaReporte(sitioId) {
     try {
       const d = await datosInforme(sitioId, $('#rArea').value);
       if (!(await avisoFaltantes(d))) return;
+      if ($('#rFotos').checked) await prepararFotos(d.todos, prog, cancel);
       const pdf = await generarPDF(d, opc(), prog);
       $('#resultados').insertAdjacentHTML('afterbegin', botonesArchivo(pdf, nombreBase() + '.pdf', 'Informe PDF listo', sitioId));
-      prog('Listo ✓');
-    } catch (e) { console.error(e); prog('Error: ' + e.message); }
+      prog('✅ Listo. Descárgalo abajo.');
+    } catch (e) { terminar(e); }
     finally { ocupado(false); }
   };
   $('#btnZip').onclick = async () => {
@@ -510,11 +569,12 @@ async function vistaReporte(sitioId) {
     try {
       const d = await datosInforme(sitioId, $('#rArea').value);
       if (!(await avisoFaltantes(d))) return;
+      await prepararFotos(d.todos, prog, cancel);
       const pdf = $('#zPdf').checked ? await generarPDF(d, opc(), prog) : null;
       const r = await generarZIP(d, opc(), prog, pdf);
       $('#resultados').insertAdjacentHTML('afterbegin', botonesArchivo(r.blob, nombreBase() + '.zip', 'ZIP de fotos listo' + (r.faltan ? ` (${r.faltan} faltantes, ver FALTANTES.txt)` : ''), sitioId));
-      prog('Listo ✓');
-    } catch (e) { console.error(e); prog('Error: ' + e.message); }
+      prog('✅ Listo. Descárgalo abajo.');
+    } catch (e) { terminar(e); }
     finally { ocupado(false); }
   };
 }

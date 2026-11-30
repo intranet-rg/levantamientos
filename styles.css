@@ -374,3 +374,8 @@ body.tema-noche .zona-peligro { border-color: #5b2330; }
 .pap-nodo.sin-cab > .pap-hijos { padding-left: 0; border-left: 0; margin-left: 0; }
 .pap-fotos summary { padding: 8px 0; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 8px; justify-content: space-between; }
 .pap-fotos .pap-fila { font-size: 13px; }
+
+.progreso { position: sticky; top: 68px; z-index: 7; background: var(--panel); color: var(--texto); border: 2px solid var(--acento); box-shadow: 0 6px 18px rgba(0,0,0,.12); }
+.progreso .prog { height: 10px; margin: 8px 0 6px; } .progreso .prog i { background: var(--acento); transition: width .3s; }
+.prog-fila { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.prog-fila .btn.chico { margin-top: 0; min-height: 32px; }
