@@ -107,8 +107,8 @@ const esMiembro = (s) => !!s && !!S.usuario && (esDuenoSitio(s) || listaCorreos(
 function permisoHasta(s) {
   try { return Number(JSON.parse(s.permisos || '{}')[S.usuario.email]) || 0; } catch (e) { return 0; }
 }
-function ventana(s) {
-  if (esAdmin()) return { abierto: true, tipo: 'admin' };
+function ventana(s, comoAdmin = esAdmin()) {
+  if (comoAdmin) return { abierto: true, tipo: 'admin' };
   const creado = Date.parse(s.creadoEn || '');
   const limite = isNaN(creado) ? Infinity : creado + (S.cfg.horasEdicion || 48) * 3600000;
   const p = permisoHasta(s), ahora = Date.now();
@@ -879,7 +879,7 @@ function urlDeConfig() {
 async function vistaLogin() {
   const reingreso = !!S.usuario;
   cabecera(CONFIG.NOMBRE_APP, reingreso ? (S.usuario.email || '') : '', reingreso ? '#/' : null);
-  if (!reingreso) ['#btnSync', '#btnAjustes'].forEach((x) => { $(x).hidden = true; });
+  if (!reingreso) { ['#btnSync', '#btnAjustes', '#navInf'].forEach((x) => { $(x).hidden = true; }); document.body.classList.remove('con-nav'); }
   const urlConfig = urlDeConfig();
   const urlGuardada = urlConfig || (await DB.meta('apiUrl')) || '';
   $('#app').innerHTML = `<div class="panel login">
@@ -1157,7 +1157,7 @@ async function ubicacionDesdeFoto(sitioId) {
 }
 
 async function vistaMapa() {
-  cabecera('Mapa de levantamientos', 'Ubicación según GPS', '#/');
+  cabecera('Mapa de levantamientos', 'Ubicación según GPS');
   const sitios = (await DB.all('sitios')).filter(vivo);
   const porSitio = await fotosPorSitio();
   const puntos = [], sinUbic = [];
@@ -1175,48 +1175,109 @@ async function vistaMapa() {
   crearMapa($('#mapaGeneral'), puntos, { alto: Math.max(320, Math.round(window.innerHeight * 0.6)) });
 }
 
+/* ===================== Avance de datos obligatorios ===================== */
+function avanceDe(equipos) {
+  let ok = 0, total = 0;
+  equipos.forEach((e) => { const a = avance(e.tipo, e.datos); ok += a.ok; total += a.total; });
+  return { ok, total, pct: total ? Math.round((ok / total) * 100) : null };
+}
+const clasePct = (p) => (p >= 75 ? 'v' : p >= 40 ? 'a' : 'r');
+const pctBadge = (av) => (av && av.pct !== null ? `<span class="pct ${clasePct(av.pct)}">${av.pct}%</span>` : '');
+const colorPct = (p) => (p >= 75 ? '#16a34a' : p >= 40 ? '#f59e0b' : '#dc2626');
+const equiposDeArbol = (a) => [...a.equipos, ...a.sistemas.flatMap((s) => s.equipos)];
+
+// Estado del plazo para mostrar en tarjetas (para el admin muestra el estado del equipo de trabajo)
+function chipEstado(s) {
+  if (!esMiembro(s) && !esAdmin()) return '<span class="chipE lec">👁 Solo lectura</span>';
+  const v = ventana(s, false);
+  return v.abierto ? `<span class="chipE ok">✏️ Abierto · quedan ${quedan(v.hasta)}</span>` : '<span class="chipE no">🔒 Cerrado</span>';
+}
+
+function tarjetaLevantamiento(s, nEq, nF, av) {
+  return `<a class="card-lev" href="#/sitio/${s.id}">
+    <div class="card-img fondo-portada" ${s.portadaId ? `data-portada-bg="${s.portadaId}"` : ''}>
+      ${chipEstado(s)}
+      <div class="cnts"><span>⚙️ ${nEq} eq.</span><span>📷 ${nF}</span></div>
+    </div>
+    <div class="card-tx"><b>${esc(s.nombre)}</b><small>${esc(s.cliente)}${s.ubicacion ? ' · ' + esc(s.ubicacion) : ''}</small>
+      ${av.pct !== null ? `<div class="prog"><i style="width:${av.pct}%;background:${colorPct(av.pct)}"></i></div>
+      <div class="prog-l"><span>Datos obligatorios</span><b>${av.pct}%</b></div>` : '<div class="prog-l"><span>Sin equipos todavía</span></div>'}
+    </div></a>`;
+}
+
+async function pintarFondos(raiz = document) {
+  for (const el of $$('[data-portada-bg]', raiz)) {
+    const f = await DB.get('fotos', el.dataset.portadaBg);
+    if (!vivo(f)) continue;
+    const data = await traerFoto(f);
+    if (data && el.isConnected) { el.style.backgroundImage = `url("${data}")`; el.classList.add('con-foto'); }
+  }
+}
+
 async function vistaInicio() {
-  cabecera(CONFIG.NOMBRE_APP, S.usuario.nombre + (esAdmin() ? ' · Admin' : ''));
+  cabecera(CONFIG.NOMBRE_APP, 'RG Energía');
   const [sitios, areas, sistemas, equipos] = await Promise.all(['sitios', 'areas', 'sistemas', 'equipos'].map((e) => DB.all(e)));
   const M = mapas(areas, sistemas);
-  const nEq = {};
-  equipos.filter(vivo).forEach((e) => { const sid = M.sitioEq(e); if (sid) nEq[sid] = (nEq[sid] || 0) + 1; });
-  const lista = sitios.filter(vivo).sort((a, b) => (a.cliente + a.nombre).localeCompare(b.cliente + b.nombre));
+  const eqPorSitio = {};
+  equipos.filter(vivo).forEach((e) => { const sid = M.sitioEq(e); if (sid) (eqPorSitio[sid] = eqPorSitio[sid] || []).push(e); });
+  const fotosSitio = await fotosPorSitio();
+  const lista = sitios.filter(vivo).sort((a, b) => String(b.actualizadoEn).localeCompare(String(a.actualizadoEn)));
   const mios = lista.filter(esMiembro);
   const otros = lista.filter((s) => !mios.includes(s));
-  const tarjetaSitio = (s) => tarjeta(`#/sitio/${s.id}`, `${esc(s.nombre)} ${etiquetaRol(s)}`, esc(s.cliente) + (s.ubicacion ? ' · ' + esc(s.ubicacion) : ''),
-    `<span class="cnt">${nEq[s.id] || 0} eq.</span>`, s.portadaId ? `<span class="mini-portada" data-portada="${s.portadaId}">${icono('sitio')}</span>` : icono('sitio'));
-  const fotos = (await DB.all('fotos')).filter(vivo);
   const pend = await contarPendientes();
+  const abiertos = mios.filter((s) => ventana(s, false).abierto).length;
+  const card = (s) => tarjetaLevantamiento(s, (eqPorSitio[s.id] || []).length, (fotosSitio[s.id] || []).length, avanceDe(eqPorSitio[s.id] || []));
+  let ultimo = await DB.meta('ultimo');
+  if (ultimo && !vivo(await DB.get('equipos', ultimo.id))) ultimo = null;
+  const resumen = [abiertos ? `${abiertos} levantamiento${abiertos > 1 ? 's' : ''} abierto${abiertos > 1 ? 's' : ''}` : 'Ningún levantamiento abierto',
+    pend ? `${pend} cambio${pend > 1 ? 's' : ''} por subir` : 'todo sincronizado'].join(' · ');
   $('#app').innerHTML = `
-    <div class="stats">
-      <div class="stat"><b>${lista.length}</b><span>Levantamientos</span></div>
-      <div class="stat"><b>${equipos.filter(vivo).length}</b><span>Equipos</span></div>
-      <div class="stat"><b>${fotos.length}</b><span>Fotos y videos</span></div>
-      <div class="stat ${pend ? 'alerta' : ''}"><b>${pend}</b><span>Por sincronizar</span></div>
-    </div>
-    <a class="btn ancho btn-mapa" href="#/mapa">🗺 Ver levantamientos en el mapa</a>
-    <div class="buscar"><input id="q" type="search" placeholder="Buscar equipo por tag, marca, modelo o serie…"></div>
-    <div id="resultados"></div>
+    <div class="saludo">Hola, ${esc(String(S.usuario.nombre).split(' ')[0])} 👋<small>${resumen}</small></div>
+    ${ultimo ? `<a class="continuar" href="#/equipo/${ultimo.id}">${chipTipo(ultimo.tipo)}<div><b>Continuar donde quedaste</b><span>${esc(ultimo.tag)} · ${esc(ultimo.donde || '')}</span></div><i>›</i></a>` : ''}
     ${esAdmin() && S.solicitudesPend ? `<a class="aviso-cerrado enlace-aviso" href="#/admin">🔔 ${S.solicitudesPend} solicitud(es) de permiso de edición pendientes</a>` : ''}
-    <div id="listaSitios">
-      <h3 class="seccion">Mis levantamientos <span>${mios.length}</span></h3>
-      ${mios.length ? mios.map(tarjetaSitio).join('') : `<p class="vacio">${puedeCrearSitio() ? 'Aún no tienes levantamientos. Crea el primero.' : 'No tienes levantamientos asignados.'}</p>`}
-      ${otros.length ? `<h3 class="seccion">Otros levantamientos <span>${otros.length}</span></h3>${otros.map(tarjetaSitio).join('')}` : ''}
-    </div>
+    <h3 class="seccion">Mis levantamientos <span>${mios.length}</span></h3>
+    ${mios.length ? mios.map(card).join('') : `<p class="vacio">${puedeCrearSitio() ? 'Aún no tienes levantamientos. Crea el primero con “+ Nuevo sitio”.' : 'No tienes levantamientos asignados.'}</p>`}
+    ${otros.length ? `<h3 class="seccion">${esAdmin() ? 'Levantamientos del equipo' : 'Otros levantamientos'} <span>${otros.length}</span></h3>${otros.map(card).join('')}` : ''}
     ${puedeCrearSitio() ? `<button class="fab" onclick="location.hash='#/nuevo/sitios/-'">+ Nuevo sitio</button>` : ''}`;
-  $$('[data-portada]').forEach((el) => pintarPortada(el, el.dataset.portada));
-  $('#q').oninput = debounce(async (ev) => {
-    const q = ev.target.value.trim().toLowerCase();
-    $('#listaSitios').hidden = !!q;
-    if (!q) { $('#resultados').innerHTML = ''; return; }
-    const sitio = Object.fromEntries(sitios.map((s) => [s.id, s]));
-    const r = equipos.filter(vivo).filter((e) => [e.tag, e.marca, e.modelo, e.serie, infoTipo(e.tipo).nombre].join(' ').toLowerCase().includes(q)).slice(0, 50);
-    $('#resultados').innerHTML = r.length ? r.map((e) => {
+  pintarFondos();
+}
+
+const FILTROS_BUSCAR = [['todos', 'Todos'], ['motor', 'Motores'], ['reductor', 'Reductores'], ['motorreductor', 'Motorreductores'],
+  ['variador', 'Variadores'], ['falla', 'Con falla'], ['incompletos', 'Incompletos']];
+
+async function vistaBuscar() {
+  cabecera('Buscar', 'Equipos en todos los levantamientos');
+  S.filtro = S.filtro || 'todos';
+  $('#app').innerHTML = `
+    <div class="buscar"><input id="q" type="search" value="${esc(S.busq || '')}" placeholder="Tag, marca, modelo o N° de serie…" autocomplete="off"></div>
+    <div class="filtros">${FILTROS_BUSCAR.map(([k, t]) => `<button class="filtro ${S.filtro === k ? 'on' : ''}" data-filtro="${k}">${t}</button>`).join('')}</div>
+    <div id="resultados"></div>`;
+  const [sitios, areas, sistemas, equipos] = await Promise.all(['sitios', 'areas', 'sistemas', 'equipos'].map((e) => DB.all(e)));
+  const M = mapas(areas, sistemas);
+  const sitio = Object.fromEntries(sitios.map((s) => [s.id, s]));
+  const vivos = equipos.filter((e) => vivo(e) && vivo(sitio[M.sitioEq(e)]));
+  const pasa = (e) => {
+    const f = S.filtro;
+    if (f === 'falla') return ['Con falla', 'Fuera de servicio'].includes(e.estado);
+    if (f === 'incompletos') { const a = avance(e.tipo, e.datos); return a.ok < a.total; }
+    return f === 'todos' || e.tipo === f;
+  };
+  const pintar = () => {
+    const q = (S.busq || '').trim().toLowerCase();
+    if (!q && S.filtro === 'todos') { $('#resultados').innerHTML = `<p class="vacio">Escribe para buscar entre ${vivos.length} equipos, o usa un filtro.</p>`; return; }
+    const r = vivos.filter(pasa).filter((e) => !q || [e.tag, e.marca, e.modelo, e.serie, infoTipo(e.tipo).nombre].join(' ').toLowerCase().includes(q));
+    $('#resultados').innerHTML = `<h3 class="seccion">${r.length} resultado${r.length === 1 ? '' : 's'}</h3>` + (r.length ? r.slice(0, 100).map((e) => {
       const s = M.Si[e.sistemaId] || {}; const a = M.A[M.areaEq(e)] || {}; const si = sitio[M.sitioEq(e)] || {};
-      return tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} · ${esc(infoTipo(e.tipo).nombre)}`, [si.nombre, a.nombre, s.nombre].filter(Boolean).map(esc).join(' › '), '', chipTipo(e.tipo));
-    }).join('') : '<p class="vacio">Sin resultados.</p>';
-  }, 200);
+      const av = avance(e.tipo, e.datos);
+      return tarjeta(`#/equipo/${e.id}`, `${esc(e.tag)} <small>${esc(infoTipo(e.tipo).nombre)}</small>`,
+        [si.nombre, a.nombre, s.nombre].filter(Boolean).map(esc).join(' › '),
+        `<span class="estado" style="background:${COLOR_ESTADO[e.estado] || '#999'}" title="${esc(e.estado)}"></span>${av.total ? `<span class="cnt">${av.ok}/${av.total}</span>` : ''}`, chipTipo(e.tipo));
+    }).join('') : '<p class="vacio">Sin resultados.</p>');
+  };
+  $('#q').oninput = debounce((ev) => { S.busq = ev.target.value; pintar(); }, 200);
+  $$('[data-filtro]').forEach((b) => { b.onclick = () => { S.filtro = b.dataset.filtro; $$('[data-filtro]').forEach((x) => x.classList.toggle('on', x === b)); pintar(); }; });
+  pintar();
+  if (!S.busq) setTimeout(() => $('#q')?.focus(), 100);
 }
 
 function panelEquipoTrabajo(sitio) {
@@ -1304,62 +1365,108 @@ function activarPermisos(sitio) {
   });
 }
 
-async function vistaSitio(id) {
+const TABS_SITIO = [['estructura', 'Estructura'], ['fotos', 'Fotos'], ['mapa', 'Mapa'], ['info', 'Info']];
+
+async function vistaSitio(id, tabPedida) {
   const sitio = await DB.get('sitios', id);
   if (!vivo(sitio)) { location.hash = '#/'; return; }
+  const tab = TABS_SITIO.some(([k]) => k === tabPedida) ? tabPedida : 'estructura';
   const ed = puedeEditarSitio(sitio);
   cabecera(sitio.nombre, sitio.cliente, '#/');
   const arbol = await arbolSitio(id);
-  const fotos = (await DB.all('fotos')).filter((f) => vivo(f) && nivelDe(f) === 'equipo');
-  const nEqArea = (a) => a.equipos.length + a.sistemas.reduce((n, s) => n + s.equipos.length, 0);
+  const todosEq = [...arbol.areas.flatMap(equiposDeArbol), ...arbol.sistemas.flatMap((s) => s.equipos), ...arbol.equipos];
+  const avSitio = avanceDe(todosEq);
   const fotosSitio = (await fotosPorSitio())[id] || [];
   const ubic = ubicacionSitio(sitio, fotosSitio);
   const portada = sitio.portadaId && fotosSitio.find((f) => f.id === sitio.portadaId);
-  $('#app').innerHTML = `
-    ${avisoSitio(sitio)}
-    <div class="panel info hero">
-      ${portada ? `<div class="portada" id="portada"><div class="sin-local">Cargando portada…</div></div>` : ''}
-      ${sitio.ubicacion ? `<div><b>Ubicación:</b> ${esc(sitio.ubicacion)}</div>` : ''}
-      ${sitio.contacto ? `<div><b>Contacto:</b> ${esc(sitio.contacto)}</div>` : ''}
-      ${sitio.notas ? `<div class="notas">${esc(sitio.notas)}</div>` : ''}
-      <div class="acciones-fila">
-        ${ed ? `<a class="btn chico" href="#/form/sitios/${id}">Editar sitio</a>` : ''}
-        <a class="btn chico primario" href="#/reporte/${id}">📄 Informe PDF / fotos</a>
-      </div>
-    </div>
-    <div class="panel">
+  const fotosEq = fotosSitio.filter((f) => nivelDe(f) === 'equipo');
+
+  let cuerpo = '';
+  if (tab === 'estructura') {
+    cuerpo = `${avisoSitio(sitio)}
+    ${arbol.areas.length ? `<h3 class="seccion">Áreas <span>${arbol.areas.length}</span></h3>${arbol.areas.map((a) => {
+      const eqs = equiposDeArbol(a);
+      return tarjeta(`#/area/${a.id}`, esc(a.nombre), `${a.sistemas.length} sistema${a.sistemas.length === 1 ? '' : 's'} · ${eqs.length} equipo${eqs.length === 1 ? '' : 's'}`,
+        pctBadge(avanceDe(eqs)), icono('area'));
+    }).join('')}` : ''}
+    ${arbol.sistemas.length ? `<h3 class="seccion">Sistemas del sitio <span>${arbol.sistemas.length}</span></h3>${arbol.sistemas.map(tarjetaSistema).join('')}` : ''}
+    ${arbol.equipos.length ? `<h3 class="seccion">Equipos del sitio <span>${arbol.equipos.length}</span></h3>${listaEquiposHTML(arbol.equipos, ed, fotosEq, false)}` : ''}
+    ${!todosEq.length && !arbol.areas.length && !arbol.sistemas.length ? `<p class="vacio">${ed ? 'Usa “+ Agregar” para crear áreas, sistemas o equipos.' : 'Todavía no tiene áreas ni equipos.'}</p>` : ''}
+    ${ed ? `<button class="fab" onclick="menuAgregar('sitio','${id}')">+ Agregar</button>` : ''}`;
+  } else if (tab === 'fotos') {
+    const n = { todas: fotosSitio.length, placa: fotosSitio.filter((f) => f.etiqueta === 'Placa').length,
+      falla: fotosSitio.filter((f) => f.etiqueta === 'Falla').length, video: fotosSitio.filter(esVideo).length };
+    cuerpo = `<div id="medios">${panelMedios('sitio', 'Registro general del sitio')}</div>
+      <h3 class="seccion">Todas las fotos del levantamiento <span>${fotosSitio.length}</span></h3>
+      <div class="filtros">${[['todas', 'Todas'], ['placa', 'Placas'], ['falla', 'Fallas'], ['video', 'Videos']].map(([k, t]) => `<button class="filtro ${k === 'todas' ? 'on' : ''}" data-gf="${k}">${t} ${n[k]}</button>`).join('')}</div>
+      <div id="galeriaSitio" class="grid-fotos"></div>`;
+  } else if (tab === 'mapa') {
+    cuerpo = `<div class="panel">
       <h3 class="sub">📍 Ubicación en el mapa</h3>
       ${ubic ? `<div id="mapaSitio" class="mapa"></div>
         <p class="nota">${ubic.lat.toFixed(5)}, ${ubic.lng.toFixed(5)} · ${ubic.fuente === 'manual' ? 'fijada por el responsable' : `según el GPS de ${ubic.n} foto(s)`} ·
           <a href="${linkMaps(ubic.lat, ubic.lng)}" target="_blank" rel="noopener">Abrir en Google Maps</a></p>`
-        : '<p class="nota">Aún sin ubicación. Se calcula sola con las fotos tomadas con la cámara de la app, o puedes marcarla en el mapa.</p>'}
+        : '<p class="nota">Aún sin ubicación. Se calcula sola con las fotos tomadas con la cámara de la app, o puedes marcarla tú.</p>'}
       ${ed ? `<div class="acciones-fila"><button class="btn chico" onclick="elegirUbicacion('${id}')">🗺 Elegir en el mapa</button>
         <button class="btn chico" onclick="ubicacionDesdeFoto('${id}')">📷 Desde una foto</button>
         <button class="btn chico" onclick="fijarUbicacion('${id}')">📍 Usar mi ubicación actual</button>
         ${ubic && ubic.fuente === 'manual' ? `<button class="btn chico" onclick="fijarUbicacion('${id}', true)">Usar la de las fotos</button>` : ''}</div>` : ''}
+    </div>`;
+  } else {
+    cuerpo = `${avisoSitio(sitio)}
+    <div class="panel info">
+      <h3 class="sub">Datos del sitio</h3>
+      <div><b>Cliente:</b> ${esc(sitio.cliente)}</div>
+      ${sitio.ubicacion ? `<div><b>Ubicación:</b> ${esc(sitio.ubicacion)}</div>` : ''}
+      ${sitio.contacto ? `<div><b>Contacto:</b> ${esc(sitio.contacto)}</div>` : ''}
+      ${sitio.notas ? `<div class="notas">${esc(sitio.notas)}</div>` : ''}
+      <div class="nota">Creado por ${esc(sitio.creadoPor || '—')} el ${fecha(sitio.creadoEn)}</div>
+      ${ed ? `<a class="btn chico" href="#/form/sitios/${id}">Editar datos del sitio</a>` : ''}
     </div>
     ${panelEquipoTrabajo(sitio)}
-    ${esAdmin() ? panelPermisos(sitio) : ''}
-    <div id="medios">${panelMedios('sitio', 'Registro general del sitio (fotos y videos)')}</div>
-    <h3 class="seccion">Áreas <span>${arbol.areas.length}</span></h3>
-    ${arbol.areas.length ? arbol.areas.map((a) => tarjeta(`#/area/${a.id}`, esc(a.nombre), esc(a.notas || ''),
-      `<span class="cnt">${a.sistemas.length} sist. · ${nEqArea(a)} eq.</span>`, icono('area'))).join('')
-      : `<p class="vacio">${ed ? 'Usa “+ Agregar” para crear áreas, sistemas o equipos.' : 'Sin áreas.'}</p>`}
-    ${arbol.sistemas.length ? `<h3 class="seccion">Sistemas del sitio <span>${arbol.sistemas.length}</span></h3>${arbol.sistemas.map(tarjetaSistema).join('')}` : ''}
-    ${arbol.equipos.length ? `<h3 class="seccion">Equipos del sitio <span>${arbol.equipos.length}</span></h3>${listaEquiposHTML(arbol.equipos, ed, fotos, false)}` : ''}
-    ${ed ? `<button class="fab" onclick="menuAgregar('sitio','${id}')">+ Agregar</button>` : ''}`;
-  if (!ed) bloquear($('#medios'));
-  activarEquipoTrabajo(sitio);
-  if (esAdmin()) activarPermisos(sitio);
-  activarMedios('sitio', id);
-  if (portada) pintarPortada($('#portada'), portada.id);
-  if (ubic) crearMapa($('#mapaSitio'), [...fotosSitio.filter(conGPS).map((f) => ({ lat: +f.lat, lng: +f.lng, chico: true, popup: `${esc(f.etiqueta)} · ${esc(fecha(fechaDeMedio(f)))}<br><a href="#/foto/${f.id}">Ver ›</a>` })),
-    { lat: ubic.lat, lng: ubic.lng, popup: `<b>${esc(sitio.nombre)}</b>` }]);
+    ${esAdmin() ? panelPermisos(sitio) : ''}`;
+  }
+
+  $('#app').innerHTML = `
+    <div class="hero-sitio fondo-portada" ${portada ? `data-portada-bg="${portada.id}"` : ''}>
+      <div class="hero-t"><b>${esc(sitio.nombre)}</b><span>${esc(sitio.cliente)}${sitio.ubicacion ? ' · ' + esc(sitio.ubicacion) : ''} · Responsable: ${esc(String(nombreDe(sitio.dueno) || sitio.creadoPor || '').split(' ')[0])}</span></div>
+      <a class="hero-pdf" href="#/reporte/${id}">📄 Informe</a>
+    </div>
+    <div class="chips-sitio"><span>🗂 ${arbol.areas.length} área${arbol.areas.length === 1 ? '' : 's'}</span><span>⚙️ ${todosEq.length} equipos</span><span>📷 ${fotosSitio.length}</span>
+      ${avSitio.pct !== null ? `<span class="c-${clasePct(avSitio.pct)}">✔ ${avSitio.pct}%</span>` : ''}${chipEstado(sitio)}</div>
+    <nav class="tabs">${TABS_SITIO.map(([k, t]) => `<a class="${k === tab ? 'on' : ''}" href="#/sitio/${id}/${k}">${t}</a>`).join('')}</nav>
+    <div class="tab-cuerpo">${cuerpo}</div>`;
+  pintarFondos();
+
+  if (tab === 'fotos') {
+    if (!ed) bloquear($('#medios'));
+    activarMedios('sitio', id);
+    const galeria = async (filtro) => {
+      const l = fotosSitio.filter((f) => filtro === 'todas' || (filtro === 'video' ? esVideo(f) : f.etiqueta.toLowerCase() === filtro))
+        .sort((a, b) => String(fechaDeMedio(a)).localeCompare(String(fechaDeMedio(b))));
+      const g = $('#galeriaSitio');
+      const eqs = Object.fromEntries(todosEq.map((e) => [e.id, e]));
+      g.innerHTML = l.length ? l.map((f) => `<a class="foto" href="#/foto/${f.id}"><div class="sin-local" data-gal="${f.id}">${esVideo(f) ? '▶ Video' : '…'}</div>
+        <span class="etq">${esVideo(f) ? '🎥 ' : ''}${esc(f.etiqueta)}${nivelDe(f) === 'equipo' && eqs[padreDe(f)] ? ' · ' + esc(eqs[padreDe(f)].tag) : ''}<small>${esc(fecha(fechaDeMedio(f)))}</small></span></a>`).join('')
+        : '<p class="vacio">No hay archivos con este filtro.</p>';
+      for (const f of l) {
+        if (esVideo(f)) continue;
+        const caja = g.querySelector(`[data-gal="${f.id}"]`);
+        const data = await traerFoto(f);
+        if (caja && caja.isConnected) caja.outerHTML = data ? `<img src="${data}" alt="" loading="lazy">` : '<div class="sin-local">Sin señal</div>';
+      }
+    };
+    $$('[data-gf]').forEach((b) => { b.onclick = () => { $$('[data-gf]').forEach((x) => x.classList.toggle('on', x === b)); galeria(b.dataset.gf); }; });
+    galeria('todas');
+  }
+  if (tab === 'mapa' && ubic) crearMapa($('#mapaSitio'), [...fotosSitio.filter(conGPS).map((f) => ({ lat: +f.lat, lng: +f.lng, chico: true, popup: `${esc(f.etiqueta)} · ${esc(fecha(fechaDeMedio(f)))}<br><a href="#/foto/${f.id}">Ver ›</a>` })),
+    { lat: ubic.lat, lng: ubic.lng, popup: `<b>${esc(sitio.nombre)}</b>` }], { alto: 320 });
+  if (tab === 'info') { activarEquipoTrabajo(sitio); if (esAdmin()) activarPermisos(sitio); }
 }
 
 function tarjetaSistema(s) {
   return tarjeta(`#/sistema/${s.id}`, esc(s.nombre), s.equipos.map((e) => esc(e.tag)).join(' → ') || esc(s.datos?.aplicacion || 'Sin equipos'),
-    `<span class="cnt">${s.equipos.length} eq.</span>`, icono('sistema'));
+    `${pctBadge(avanceDe(s.equipos))}<span class="cnt">${s.equipos.length} eq.</span>`, icono('sistema'));
 }
 
 async function vistaArea(id) {
@@ -1569,11 +1676,20 @@ async function vistaEquipo(id) {
   cabecera(`${e.tag} · ${t.nombre}`, [area?.nombre, sistema?.nombre].filter(Boolean).join(' › ') || sitio?.nombre || '', rutaNivel(...padreEquipo(e)));
   e.datos = e.datos || {};
   const otros = otrosDatos(e.tipo, e.datos);
+  const av = avance(e.tipo, e.datos);
+  const nArch = (await medios('equipo', id)).length;
+  DB.setMeta('ultimo', { id, tag: e.tag, tipo: e.tipo, donde: [sitio?.nombre, area?.nombre, sistema?.nombre].filter(Boolean).join(' › ') });
+  S.tabEq = S.tabEq || 'datos';
   $('#app').innerHTML = `
     ${avisoSitio(sitio)}
+    <div class="eq-cab">${chipTipo(e.tipo)}<div class="eq-cab-tx"><b id="cabTag">${esc(e.tag)}</b>
+      <small>${esc([e.marca, e.modelo].filter(Boolean).join(' ') || t.nombre)} · <span style="color:${COLOR_ESTADO[e.estado] || '#999'}">${esc(e.estado || '')}</span></small></div>
+      ${av.total ? `<div class="anillo" id="anillo" style="--p:${Math.round((av.ok / av.total) * 100)};--c:${colorPct((av.ok / av.total) * 100)}"><span>${av.ok}/${av.total}</span></div>` : ''}</div>
+    <nav class="tabs tabs-eq">${[['datos', 'Datos'], ['fotos', `Fotos (${nArch})`], ['obs', 'Observaciones']].map(([k, n]) => `<a href="javascript:void 0" data-tabeq="${k}" class="${S.tabEq === k ? 'on' : ''}">${n}</a>`).join('')}</nav>
     <form id="fEq" class="formulario" autocomplete="off" onsubmit="return false">
       <div class="guardado" id="guardado">Guardado en el equipo ✓</div>
-      ${panelMedios('equipo')}
+      <div data-tabc="fotos" ${S.tabEq === 'fotos' ? '' : 'hidden'}>${panelMedios('equipo')}</div>
+      <div data-tabc="datos" ${S.tabEq === 'datos' ? '' : 'hidden'}>
 
       <details class="grupo" open><summary>Identificación</summary><div class="campos" data-scope="base">
         <div class="campo"><span class="lbl">Tipo de equipo</span><div class="ctrl tipo-actual">${chipTipo(e.tipo)} <b>${esc(t.nombre)}</b>
@@ -1588,22 +1704,32 @@ async function vistaEquipo(id) {
 
       ${gruposHTML(e.tipo, e.datos)}
 
-      <details class="grupo" open><summary>Observaciones</summary><div class="campos" data-scope="base">
-        <label class="campo"><span class="lbl">Observaciones / hallazgos</span><div class="ctrl"><textarea data-b="observaciones" rows="4">${esc(e.observaciones)}</textarea></div></label>
-      </div></details>
-
       ${otros.length ? `<details class="grupo"><summary>Otros datos guardados (${otros.length})</summary>
         <div class="campos"><p class="nota">Datos ingresados con otro tipo de equipo o con una versión anterior del formulario. Se conservan y no se pierden.</p>
         ${otros.map(([k, v]) => `<div class="campo"><span class="lbl">${esc(etiquetaCampo(k))}</span><div class="valor">${esc(v)}</div></div>`).join('')}</div></details>` : ''}
+      </div>
+
+      <div data-tabc="obs" ${S.tabEq === 'obs' ? '' : 'hidden'}>
+      <details class="grupo" open><summary>Observaciones / hallazgos</summary><div class="campos" data-scope="base">
+        <label class="campo"><span class="lbl">Observaciones / hallazgos</span><div class="ctrl"><textarea data-b="observaciones" rows="6">${esc(e.observaciones)}</textarea></div></label>
+      </div></details>
 
       <div class="acciones solo-edicion">
         <button type="button" class="btn" id="btnMoverEq">↪ Mover a otro lugar</button>
         <button type="button" class="btn" id="btnDuplicar">Duplicar equipo</button>
         <button type="button" class="btn peligro" id="btnEliminar">Eliminar</button>
       </div>
+      </div>
     </form>`;
 
   const form = $('#fEq');
+  $$('[data-tabeq]').forEach((b) => {
+    b.onclick = () => {
+      S.tabEq = b.dataset.tabeq;
+      $$('[data-tabeq]').forEach((x) => x.classList.toggle('on', x === b));
+      $$('[data-tabc]').forEach((c) => { c.hidden = c.dataset.tabc !== S.tabEq; });
+    };
+  });
   activarMedios('equipo', id);
   if (!ed) { bloquear(form); return; }
 
@@ -1618,6 +1744,9 @@ async function vistaEquipo(id) {
     });
     const g = $('#guardado');
     if (!g) return; // ya se cambió de pantalla (igual quedó guardado)
+    const a2 = avance(actual.tipo, actual.datos), an = $('#anillo');
+    if (an && a2.total) { const p = Math.round((a2.ok / a2.total) * 100); an.style.setProperty('--p', p); an.style.setProperty('--c', colorPct(p)); $('span', an).textContent = `${a2.ok}/${a2.total}`; }
+    if ($('#cabTag')) $('#cabTag').textContent = actual.tag;
     $('#titulo').textContent = `${actual.tag} · ${t.nombre}`;
     g.classList.add('visible'); clearTimeout(g._t); g._t = setTimeout(() => g.classList.remove('visible'), 1200);
   };
@@ -1944,7 +2073,7 @@ async function vistaPapelera() {
 }
 
 async function vistaAjustes() {
-  cabecera('Ajustes', S.usuario.nombre, '#/');
+  cabecera('Ajustes', S.usuario.nombre);
   const pend = await contarPendientes();
   let espacio = '';
   if (navigator.storage && navigator.storage.estimate) {
@@ -2001,11 +2130,13 @@ async function vistaAjustes() {
 async function render() {
   window.scrollTo(0, 0);
   liberarURLs();
+  marcarNav();
   const [, r, a, b] = (location.hash || '#/').split('/');
   if (!S.usuario || r === 'login') return vistaLogin();
   try {
     switch (r) {
-      case 'sitio': return await vistaSitio(a);
+      case 'sitio': return await vistaSitio(a, b);
+      case 'buscar': return await vistaBuscar();
       case 'area': return await vistaArea(a);
       case 'sistema': return await vistaSistema(a);
       case 'equipo': return await vistaEquipo(a);
@@ -2037,9 +2168,16 @@ function aplicarTema(t) {
 
 function estadoRed() { $('#estadoRed').hidden = navigator.onLine; }
 
+function marcarNav() {
+  const r = (location.hash || '#/').split('/')[1] || '';
+  const sec = ['mapa', 'buscar'].includes(r) ? r : ['ajustes', 'admin', 'papelera'].includes(r) ? 'ajustes' : 'inicio';
+  $$('#navInf a').forEach((a) => a.classList.toggle('on', a.dataset.sec === sec));
+}
+
 function iniciarSesion() {
   $('#btnSync').hidden = false;
-  $('#btnAjustes').hidden = false;
+  $('#navInf').hidden = false;
+  document.body.classList.add('con-nav');
   actualizarBadge();
   if (!S.intervalo) S.intervalo = setInterval(() => { if (navigator.onLine) sincronizar({ silencioso: true }); }, 120000);
 }
