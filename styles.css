@@ -352,3 +352,5 @@ body.tema-claro .hero-pdf { background: #fff; color: #1d4ed8; }
 body.tema-claro .tabs { top: 60px; }
 body.tema-noche .chips-sitio .c-v { color: #86efac; } body.tema-noche .chips-sitio .c-a { color: #fcd34d; } body.tema-noche .chips-sitio .c-r { color: #fca5a5; }
 body.tema-noche .anillo { background: conic-gradient(var(--c) calc(var(--p) * 1%), #22304a 0); }
+.zona-peligro { border-color: #f1c4c4; }
+body.tema-noche .zona-peligro { border-color: #5b2330; }

@@ -1424,7 +1424,10 @@ async function vistaSitio(id, tabPedida) {
       ${ed ? `<a class="btn chico" href="#/form/sitios/${id}">Editar datos del sitio</a>` : ''}
     </div>
     ${panelEquipoTrabajo(sitio)}
-    ${esAdmin() ? panelPermisos(sitio) : ''}`;
+    ${esAdmin() ? panelPermisos(sitio) : ''}
+    ${ed ? `<div class="panel zona-peligro"><h3 class="sub">Eliminar levantamiento</h3>
+      <p class="nota">Elimina el sitio con todas sus áreas, sistemas, equipos, fotos y videos. ${esAdmin() ? 'Podrás restaurarlo desde Ajustes › Papelera.' : 'Solo el administrador puede restaurarlo.'}</p>
+      <button class="btn peligro" onclick="eliminarConContenido('sitios','${id}')">🗑 Eliminar levantamiento completo</button></div>` : ''}`;
   }
 
   $('#app').innerHTML = `
@@ -1757,13 +1760,7 @@ async function vistaEquipo(id) {
 
   $('#btnTipo').onclick = () => cambiarTipo(id);
   $('#btnMoverEq').onclick = () => moverEquipoA(id);
-  $('#btnEliminar').onclick = async () => {
-    if (!confirm(`¿Eliminar ${e.tag}? Se ocultará para todos los técnicos.`)) return;
-    const actual = await DB.get('equipos', id);
-    actual.eliminado = true;
-    await guardar('equipos', actual);
-    location.hash = rutaNivel(...padreEquipo(e));
-  };
+  $('#btnEliminar').onclick = () => eliminarConContenido('equipos', id);
   $('#btnDuplicar').onclick = async () => {
     const actual = await DB.get('equipos', id);
     const nuevo = await crearEquipo(...padreEquipo(actual), actual.tipo, actual);
@@ -1886,21 +1883,57 @@ async function vistaForm(ent, id, padreId) {
   };
   const del = $('#btnEliminarGen');
   if (del) {
-    del.onclick = async () => {
-      const nv = RUTA_DE[ent];
-      const nSis = (await DB.all('sistemas')).filter((x) => vivo(x) && (ent === 'areas' ? x.areaId === id : ent === 'sitios' && !x.areaId && x.sitioId === id)).length;
-      const nHijos = (ent === 'sitios' ? (await hijos('areas', 'sitioId', id)).length : 0) + nSis + (await equiposEn(nv, id)).length;
-      if (nHijos) { toast('Primero elimina o mueve lo que tiene adentro.', 3500); return; }
-      if (!confirm('¿Eliminar?')) return;
-      const r = await DB.get(ent, id);
-      r.eliminado = true;
-      await guardar(ent, r);
-      location.hash = ent === 'sitios' ? '#/' : ent === 'areas' ? rutaNivel('sitio', r.sitioId) : rutaNivel(...padreSistema(r));
-    };
+    del.onclick = () => eliminarConContenido(ent, id);
   }
 }
 
 /* ===================== Administración de usuarios ===================== */
+
+/* ===================== Eliminar con todo su contenido ===================== */
+// Todo lo que está dentro de un sitio / área / sistema / equipo (incluye lo ya eliminado)
+async function descendientes(ent, id) {
+  const T = {};
+  for (const e of ['areas', 'sistemas', 'equipos', 'fotos']) T[e] = await DB.all(e);
+  const padreDeRec = (e, r) => (e === 'areas' ? ['sitios', r.sitioId]
+    : e === 'sistemas' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreSistema(r))
+      : e === 'equipos' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(r))
+        : [ENT_NIVEL[nivelDe(r)], padreDe(r)]);
+  const dentro = new Set([`${ent}|${id}`]);
+  const out = [];
+  for (const e of ['areas', 'sistemas', 'equipos', 'fotos']) {
+    for (const r of T[e]) {
+      const [pe, pid] = padreDeRec(e, r);
+      if (dentro.has(`${pe}|${pid}`)) { dentro.add(`${e}|${r.id}`); out.push([e, r]); }
+    }
+  }
+  return out;
+}
+
+// Elimina un elemento y todo lo que contiene. Queda en la Papelera y se puede restaurar completo.
+async function eliminarConContenido(ent, id) {
+  const raiz = await DB.get(ent, id);
+  if (!raiz || !(await puedeEditarEnt(ent, raiz))) return toast('No tienes permiso para eliminar esto (o el levantamiento está cerrado).', 4000);
+  const desc = (await descendientes(ent, id)).filter(([, r]) => vivo(r));
+  const n = (e) => desc.filter(([x]) => x === e).length;
+  const nombre = ent === 'equipos' ? raiz.tag : raiz.nombre;
+  const detalle = [['areas', 'área(s)'], ['sistemas', 'sistema(s)'], ['equipos', 'equipo(s)'], ['fotos', 'foto(s)/video(s)']]
+    .filter(([e]) => n(e)).map(([e, t]) => `• ${n(e)} ${t}`).join('\n');
+  const tipo = { sitios: 'el levantamiento', areas: 'el área', sistemas: 'el sistema', equipos: 'el equipo' }[ent];
+  if (!confirm(`¿Eliminar ${tipo} "${nombre}"${detalle ? ' y todo lo que contiene?\n\n' + detalle : '?'}\n\nSe ocultará para todos. El administrador lo puede restaurar desde la Papelera.`)) return;
+  const ts = ahoraISO();
+  const marcar = async (e, r) => {
+    if (e === 'fotos' && r._pending) { await DB.del('fotos', r.id); await DB.del('blobs', r.id); return; }
+    Object.assign(r, { eliminado: true, actualizadoEn: ts, actualizadoPor: S.usuario.nombre, _dirty: true });
+    await DB.put(e, r);
+  };
+  for (const [e, r] of desc) await marcar(e, r);
+  await marcar(ent, raiz);
+  actualizarBadge();
+  toast(`Eliminado ✓${desc.length ? ` (con ${desc.length} elemento(s) adentro)` : ''}`, 3500);
+  location.hash = ent === 'sitios' ? '#/' : ent === 'areas' ? rutaNivel('sitio', raiz.sitioId)
+    : ent === 'sistemas' ? rutaNivel(...padreSistema(raiz)) : rutaNivel(...padreEquipo(raiz));
+  sincronizar({ silencioso: true });
+}
 
 async function vistaAdmin() {
   if (!esAdmin()) { location.hash = '#/'; return; }
@@ -2045,18 +2078,31 @@ async function vistaPapelera() {
   };
   const ICON = { sitios: '📍 Sitio', areas: '▸ Área', sistemas: '▸ Sistema', equipos: '⚙️ Equipo', fotos: '🖼' };
   const items = [];
-  for (const ent of Object.keys(T)) for (const r of Object.values(T[ent])) if (r.eliminado) items.push({ ent, r, donde: ent === 'sitios' ? '' : await ruta(ent, r) });
+  // Solo se listan los elementos "raíz": lo que se eliminó junto con su contenedor va incluido en él
+  const padreRec = (e, r) => (e === 'areas' ? ['sitios', r.sitioId] : e === 'sistemas' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreSistema(r))
+    : e === 'equipos' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(r)) : e === 'fotos' ? [ENT_NIVEL[nivelDe(r)], padreDe(r)] : null);
+  const nDentro = {};
+  for (const ent of Object.keys(T)) for (const r of Object.values(T[ent])) {
+    if (!r.eliminado) continue;
+    const pr = padreRec(ent, r); const p = pr && T[pr[0]][pr[1]];
+    if (p && p.eliminado && p.actualizadoEn === r.actualizadoEn) { const k = pr[0] + '|' + pr[1]; nDentro[k] = (nDentro[k] || 0) + 1; continue; }
+    items.push({ ent, r, donde: ent === 'sitios' ? '' : await ruta(ent, r) });
+  }
   items.sort((a, b) => String(b.r.actualizadoEn).localeCompare(String(a.r.actualizadoEn)));
   $('#app').innerHTML = `<p class="nota">Nada de lo que se elimina en la app se pierde: queda aquí (y los archivos en la carpeta "_Eliminados" de Drive). Al restaurar algo, también se restaura lo que lo contiene.</p>
     ${items.length ? items.slice(0, 300).map((x) => `<div class="panel usr">
       <div class="t1">${ICON[x.ent]} ${esc(nombre(x.ent, x.r))}</div>
-      <div class="t2">${esc(x.donde)}${x.donde ? ' · ' : ''}eliminado por ${esc(x.r.actualizadoPor || '—')} el ${fecha(x.r.actualizadoEn)}</div>
+      <div class="t2">${esc(x.donde)}${x.donde ? ' · ' : ''}${nDentro[x.ent + '|' + x.r.id] ? `con contenido · ` : ''}eliminado por ${esc(x.r.actualizadoPor || '—')} el ${fecha(x.r.actualizadoEn)}</div>
       <div class="fila-add"><button class="btn primario" data-rest="${x.ent}|${x.r.id}">↩ Restaurar</button></div></div>`).join('')
       : '<p class="vacio">La papelera está vacía.</p>'}`;
   $$('[data-rest]').forEach((b) => {
     b.onclick = async () => {
       let [ent, id] = b.dataset.rest.split('|');
       let r = await DB.get(ent, id);
+      // lo que se eliminó junto con este elemento (mismo momento) también vuelve
+      const ts = r.actualizadoEn;
+      const junto = ent === 'fotos' ? [] : (await descendientes(ent, id)).filter(([, x]) => x.eliminado && x.actualizadoEn === ts);
+      for (const [e, x] of junto) { x.eliminado = false; await guardar(e, x); }
       const padre = (e, x) => (e === 'fotos' ? [nivelDe(x), padreDe(x)] : e === 'equipos' ? padreEquipo(x) : e === 'sistemas' ? padreSistema(x) : e === 'areas' ? ['sitio', x.sitioId] : null);
       // restaura también los contenedores eliminados
       while (r) {
@@ -2065,7 +2111,7 @@ async function vistaPapelera() {
         if (!p) break;
         ent = ENT_NIVEL[p[0]]; r = await DB.get(ent, p[1]);
       }
-      toast('Restaurado ✓ (se aplica al sincronizar)');
+      toast(`Restaurado ✓${junto.length ? ` con ${junto.length} elemento(s) adentro` : ''} (se aplica al sincronizar)`, 3500);
       sincronizar({ silencioso: true });
       vistaPapelera();
     };
