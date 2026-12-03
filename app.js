@@ -26,7 +26,7 @@ const ESTADOS = ['Operativo', 'Operativo con observaciones', 'Con falla', 'Fuera
 const COLOR_ESTADO = { 'Operativo': '#16a34a', 'Operativo con observaciones': '#ca8a04', 'Con falla': '#dc2626', 'Fuera de servicio': '#6b7280' };
 const ETIQUETAS_EQUIPO = ['Placa', 'General', 'Montaje', 'Eje / Medida', 'Entorno', 'Falla', 'Otro'];
 const ETIQUETAS_LUGAR = ['General', 'Acceso', 'Entorno', 'Instalación', 'Seguridad', 'Falla', 'Otro'];
-const ENTIDADES = ['sitios', 'areas', 'sistemas', 'equipos', 'fotos'];
+const ENTIDADES = ['sitios', 'areas', 'sistemas', 'equipos', 'fotos', 'notas'];
 const ENT_NIVEL = { sitio: 'sitios', area: 'areas', sistema: 'sistemas', equipo: 'equipos' };
 const ROLES = { admin: 'Administrador', tecnico: 'Técnico (crea levantamientos)', lector: 'Solo lectura' };
 const MAX_VIDEO_MB = 300;
@@ -1365,7 +1365,86 @@ function activarPermisos(sitio) {
   });
 }
 
-const TABS_SITIO = [['estructura', 'Estructura'], ['fotos', 'Fotos'], ['mapa', 'Mapa'], ['info', 'Info']];
+/* ===================== Notas (bitácora) ===================== */
+// Notas en cualquier nivel: sitio (nota general de la visita), área, sistema o equipo.
+// Cada nota guarda quién la escribió y cuándo. Solo su autor (o el admin) la edita o elimina.
+const CATEGORIAS_NOTA = [['General', '📝'], ['Hallazgo', '🔎'], ['Pendiente', '⏳'], ['Seguridad', '⚠️'], ['Cliente', '🤝']];
+const icoNota = (c) => (CATEGORIAS_NOTA.find(([k]) => k === c) || ['', '📝'])[1];
+async function notasDe(nivel, padreId) {
+  return (await DB.all('notas')).filter((n) => vivo(n) && n.nivel === nivel && n.padreId === padreId)
+    .sort((a, b) => String(b.creadoEn).localeCompare(String(a.creadoEn)));
+}
+const esAutorNota = (n) => esAdmin() || String(n.autorEmail || '').toLowerCase() === S.usuario.email || (!n.autorEmail && n.creadoPor === S.usuario.nombre);
+
+function panelNotas(titulo = 'Notas') {
+  return `<section class="panel notas-panel" id="panelNotas">
+    <div class="fila-tit"><h3>📝 ${esc(titulo)} <span id="nNotas">0</span></h3></div>
+    <div class="nota-nueva solo-edicion">
+      <div class="ctrl"><textarea id="txtNota" rows="3" placeholder="Escribe una nota… (queda registrado quién la escribió y cuándo)"></textarea></div>
+      <div class="fila-add">
+        <div class="ctrl"><select id="catNota">${CATEGORIAS_NOTA.map(([k, i]) => `<option value="${k}">${i} ${k}</option>`).join('')}</select></div>
+        <button type="button" class="btn primario" id="btnNota">Guardar nota</button>
+      </div>
+    </div>
+    <div id="listaNotas"></div>
+  </section>`;
+}
+
+async function activarNotas(nivel, padreId, ed) {
+  const pintar = async () => {
+    const lista = await notasDe(nivel, padreId);
+    const n = $('#nNotas'); if (n) n.textContent = lista.length;
+    const t = $('[data-tabeq="obs"]'); if (t) t.textContent = `Notas (${lista.length})`;
+    const cont = $('#listaNotas');
+    if (!cont) return;
+    cont.innerHTML = lista.length ? lista.map((x) => {
+      const editada = x.actualizadoEn && x.creadoEn && Date.parse(x.actualizadoEn) - Date.parse(x.creadoEn) > 60000;
+      return `<div class="nota-item" data-nota="${x.id}">
+        <div class="nota-cab"><span class="nota-cat">${icoNota(x.categoria)} ${esc(x.categoria || 'General')}</span>
+          ${x._dirty ? '<span class="pend-mini" title="Pendiente de sincronizar">●</span>' : ''}</div>
+        <div class="nota-txt">${esc(x.texto)}</div>
+        <div class="nota-pie">✍️ <b>${esc(x.creadoPor || '—')}</b> · ${esc(fechaHora(x.creadoEn))}${editada ? ` · editada por ${esc(x.actualizadoPor || '')} el ${esc(fechaHora(x.actualizadoEn))}` : ''}
+          ${ed && esAutorNota(x) ? `<span class="nota-acc"><button type="button" class="lnk" data-edit-nota="${x.id}">Editar</button><button type="button" class="lnk peligro" data-del-nota="${x.id}">Eliminar</button></span>` : ''}</div>
+      </div>`;
+    }).join('') : '<p class="vacio">Sin notas todavía.</p>';
+    $$('[data-del-nota]', cont).forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('¿Eliminar esta nota? El administrador la puede restaurar desde la Papelera.')) return;
+        const x = await DB.get('notas', b.dataset.delNota);
+        x.eliminado = true; await guardar('notas', x); pintar();
+      };
+    });
+    $$('[data-edit-nota]', cont).forEach((b) => {
+      b.onclick = async () => {
+        const x = await DB.get('notas', b.dataset.editNota);
+        const caja = b.closest('.nota-item');
+        caja.innerHTML = `<div class="ctrl"><textarea rows="4">${esc(x.texto)}</textarea></div>
+          <div class="fila-add"><div class="ctrl"><select>${CATEGORIAS_NOTA.map(([k, i]) => `<option value="${k}" ${k === x.categoria ? 'selected' : ''}>${i} ${k}</option>`).join('')}</select></div>
+          <button type="button" class="btn primario">Guardar</button><button type="button" class="btn">Cancelar</button></div>`;
+        const [bG, bC] = $$('button', caja);
+        bC.onclick = pintar;
+        bG.onclick = async () => {
+          const txt = $('textarea', caja).value.trim();
+          if (!txt) return toast('La nota está vacía');
+          x.texto = txt; x.categoria = $('select', caja).value;
+          await guardar('notas', x); toast('Nota actualizada ✓'); pintar();
+        };
+      };
+    });
+  };
+  const btn = $('#btnNota');
+  if (btn) btn.onclick = async () => {
+    const txt = $('#txtNota').value.trim();
+    if (!txt) return toast('Escribe la nota primero');
+    await guardar('notas', { id: uid(), nivel, padreId, categoria: $('#catNota').value, texto: txt, autorEmail: S.usuario.email, eliminado: false });
+    $('#txtNota').value = '';
+    toast('Nota guardada ✓');
+    pintar();
+  };
+  await pintar();
+}
+
+const TABS_SITIO = [['estructura', 'Estructura'], ['fotos', 'Fotos'], ['notas', 'Notas'], ['mapa', 'Mapa'], ['info', 'Info']];
 
 async function vistaSitio(id, tabPedida) {
   const sitio = await DB.get('sitios', id);
@@ -1380,6 +1459,7 @@ async function vistaSitio(id, tabPedida) {
   const ubic = ubicacionSitio(sitio, fotosSitio);
   const portada = sitio.portadaId && fotosSitio.find((f) => f.id === sitio.portadaId);
   const fotosEq = fotosSitio.filter((f) => nivelDe(f) === 'equipo');
+  const nNotasSitio = (await notasDe('sitio', id)).length;
 
   let cuerpo = '';
   if (tab === 'estructura') {
@@ -1400,6 +1480,9 @@ async function vistaSitio(id, tabPedida) {
       <h3 class="seccion">Todas las fotos del levantamiento <span>${fotosSitio.length}</span></h3>
       <div class="filtros">${[['todas', 'Todas'], ['placa', 'Placas'], ['falla', 'Fallas'], ['video', 'Videos']].map(([k, t]) => `<button class="filtro ${k === 'todas' ? 'on' : ''}" data-gf="${k}">${t} ${n[k]}</button>`).join('')}</div>
       <div id="galeriaSitio" class="grid-fotos"></div>`;
+  } else if (tab === 'notas') {
+    cuerpo = `${avisoSitio(sitio)}${panelNotas('Notas generales de la visita')}
+      <p class="nota">Las notas de cada área, sistema o equipo se agregan dentro de cada uno. Todas aparecen en el informe PDF.</p>`;
   } else if (tab === 'mapa') {
     cuerpo = `<div class="panel">
       <h3 class="sub">📍 Ubicación en el mapa</h3>
@@ -1437,7 +1520,7 @@ async function vistaSitio(id, tabPedida) {
     </div>
     <div class="chips-sitio"><span>🗂 ${arbol.areas.length} área${arbol.areas.length === 1 ? '' : 's'}</span><span>⚙️ ${todosEq.length} equipos</span><span>📷 ${fotosSitio.length}</span>
       ${avSitio.pct !== null ? `<span class="c-${clasePct(avSitio.pct)}">✔ ${avSitio.pct}%</span>` : ''}${chipEstado(sitio)}</div>
-    <nav class="tabs">${TABS_SITIO.map(([k, t]) => `<a class="${k === tab ? 'on' : ''}" href="#/sitio/${id}/${k}">${t}</a>`).join('')}</nav>
+    <nav class="tabs">${TABS_SITIO.map(([k, t]) => `<a class="${k === tab ? 'on' : ''}" href="#/sitio/${id}/${k}">${t}${k === 'notas' && nNotasSitio ? ` <i class="tab-n">${nNotasSitio}</i>` : ''}</a>`).join('')}</nav>
     <div class="tab-cuerpo">${cuerpo}</div>`;
   pintarFondos();
 
@@ -1465,6 +1548,7 @@ async function vistaSitio(id, tabPedida) {
   if (tab === 'mapa' && ubic) crearMapa($('#mapaSitio'), [...fotosSitio.filter(conGPS).map((f) => ({ lat: +f.lat, lng: +f.lng, chico: true, popup: `${esc(f.etiqueta)} · ${esc(fecha(fechaDeMedio(f)))}<br><a href="#/foto/${f.id}">Ver ›</a>` })),
     { lat: ubic.lat, lng: ubic.lng, popup: `<b>${esc(sitio.nombre)}</b>` }], { alto: 320 });
   if (tab === 'info') { activarEquipoTrabajo(sitio); if (esAdmin()) activarPermisos(sitio); }
+  if (tab === 'notas') { if (!ed) bloquear($('#panelNotas')); activarNotas('sitio', id, ed); }
 }
 
 function tarjetaSistema(s) {
@@ -1485,12 +1569,15 @@ async function vistaArea(id) {
     ${area.notas || ed ? `<div class="panel info">${area.notas ? `<div class="notas">${esc(area.notas)}</div>` : ''}
       ${ed ? `<a class="btn chico" href="#/form/areas/${id}">Editar área</a>` : ''}</div>` : ''}
     <div id="medios">${panelMedios('area', 'Fotos y videos del área')}</div>
+    ${panelNotas('Notas del área')}
     ${nodo.sistemas.length ? `<h3 class="seccion">Sistemas <span>${nodo.sistemas.length}</span></h3>${nodo.sistemas.map(tarjetaSistema).join('')}` : ''}
     ${nodo.equipos.length ? `<h3 class="seccion">Equipos del área <span>${nodo.equipos.length}</span></h3>${listaEquiposHTML(nodo.equipos, ed, fotos, false)}` : ''}
     ${!nodo.sistemas.length && !nodo.equipos.length ? `<p class="vacio">${ed ? 'Usa “+ Agregar” para crear un sistema (motor → acople → reductor) o agregar equipos directo en esta área.' : 'Sin sistemas ni equipos.'}</p>` : ''}
     ${ed ? `<button class="fab" onclick="menuAgregar('area','${id}')">+ Agregar</button>` : ''}`;
   if (!ed) bloquear($('#medios'));
   activarMedios('area', id);
+  if (!ed) bloquear($('#panelNotas'));
+  activarNotas('area', id, ed);
 }
 
 function chipTipo(tipo) {
@@ -1530,12 +1617,15 @@ async function vistaSistema(id) {
     <div class="panel info">${resumen || '<div class="nota">Sin datos de aplicación todavía.</div>'}
       <a class="btn chico" href="#/form/sistemas/${id}">${ed ? 'Editar sistema / aplicación' : 'Ver datos del sistema'}</a></div>
     <div id="medios">${panelMedios('sistema', 'Fotos y videos del sistema')}</div>
+    ${panelNotas('Notas del sistema')}
     <h3 class="seccion">Equipos en orden de transmisión <span>${equipos.length}</span></h3>
     ${equipos.length ? listaEquiposHTML(equipos, ed, fotos, true)
       : '<p class="vacio">Agrega los equipos en el orden de la transmisión: motor → acople → reductor → carga. El variador o tablero también van aquí aunque estén en otra sala.</p>'}
     ${ed ? `<button class="fab" onclick="elegirTipo('sistema','${id}')">+ Agregar equipo</button>` : ''}`;
   if (!ed) bloquear($('#medios'));
   activarMedios('sistema', id);
+  if (!ed) bloquear($('#panelNotas'));
+  activarNotas('sistema', id, ed);
 }
 
 async function moverEquipo(id, delta) {
@@ -1688,7 +1778,7 @@ async function vistaEquipo(id) {
     <div class="eq-cab">${chipTipo(e.tipo)}<div class="eq-cab-tx"><b id="cabTag">${esc(e.tag)}</b>
       <small>${esc([e.marca, e.modelo].filter(Boolean).join(' ') || t.nombre)} · <span style="color:${COLOR_ESTADO[e.estado] || '#999'}">${esc(e.estado || '')}</span></small></div>
       ${av.total ? `<div class="anillo" id="anillo" style="--p:${Math.round((av.ok / av.total) * 100)};--c:${colorPct((av.ok / av.total) * 100)}"><span>${av.ok}/${av.total}</span></div>` : ''}</div>
-    <nav class="tabs tabs-eq">${[['datos', 'Datos'], ['fotos', `Fotos (${nArch})`], ['obs', 'Observaciones']].map(([k, n]) => `<a href="javascript:void 0" data-tabeq="${k}" class="${S.tabEq === k ? 'on' : ''}">${n}</a>`).join('')}</nav>
+    <nav class="tabs tabs-eq">${[['datos', 'Datos'], ['fotos', `Fotos (${nArch})`], ['obs', 'Notas']].map(([k, n]) => `<a href="javascript:void 0" data-tabeq="${k}" class="${S.tabEq === k ? 'on' : ''}">${n}</a>`).join('')}</nav>
     <form id="fEq" class="formulario" autocomplete="off" onsubmit="return false">
       <div class="guardado" id="guardado">Guardado en el equipo ✓</div>
       <div data-tabc="fotos" ${S.tabEq === 'fotos' ? '' : 'hidden'}>${panelMedios('equipo')}</div>
@@ -1713,9 +1803,10 @@ async function vistaEquipo(id) {
       </div>
 
       <div data-tabc="obs" ${S.tabEq === 'obs' ? '' : 'hidden'}>
-      <details class="grupo" open><summary>Observaciones / hallazgos</summary><div class="campos" data-scope="base">
-        <label class="campo"><span class="lbl">Observaciones / hallazgos</span><div class="ctrl"><textarea data-b="observaciones" rows="6">${esc(e.observaciones)}</textarea></div></label>
+      <details class="grupo" open><summary>Observaciones generales del equipo</summary><div class="campos" data-scope="base">
+        <label class="campo"><span class="lbl">Observaciones / hallazgos</span><div class="ctrl"><textarea data-b="observaciones" rows="4">${esc(e.observaciones)}</textarea></div></label>
       </div></details>
+      ${panelNotas('Notas del equipo (con fecha y autor)')}
 
       <div class="acciones solo-edicion">
         <button type="button" class="btn" id="btnMoverEq">↪ Mover a otro lugar</button>
@@ -1734,6 +1825,7 @@ async function vistaEquipo(id) {
     };
   });
   activarMedios('equipo', id);
+  activarNotas('equipo', id, ed);
   if (!ed) { bloquear(form); return; }
 
   const guardarEq = async () => {
@@ -1753,7 +1845,7 @@ async function vistaEquipo(id) {
     $('#titulo').textContent = `${actual.tag} · ${t.nombre}`;
     g.classList.add('visible'); clearTimeout(g._t); g._t = setTimeout(() => g.classList.remove('visible'), 1200);
   };
-  const enMedios = (ev) => ev.target.closest('.fotos-panel');
+  const enMedios = (ev) => ev.target.closest('.fotos-panel, .notas-panel');
   const guardarDeb = debounce(guardarEq, 600);
   form.addEventListener('input', (ev) => { if (!enMedios(ev)) guardarDeb(); });
   form.addEventListener('change', (ev) => { if (!enMedios(ev)) guardarEq(); });
@@ -1893,14 +1985,14 @@ async function vistaForm(ent, id, padreId) {
 // Todo lo que está dentro de un sitio / área / sistema / equipo (incluye lo ya eliminado)
 async function descendientes(ent, id) {
   const T = {};
-  for (const e of ['areas', 'sistemas', 'equipos', 'fotos']) T[e] = await DB.all(e);
+  for (const e of ['areas', 'sistemas', 'equipos', 'fotos', 'notas']) T[e] = await DB.all(e);
   const padreDeRec = (e, r) => (e === 'areas' ? ['sitios', r.sitioId]
     : e === 'sistemas' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreSistema(r))
       : e === 'equipos' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(r))
-        : [ENT_NIVEL[nivelDe(r)], padreDe(r)]);
+        : e === 'notas' ? [ENT_NIVEL[r.nivel], r.padreId] : [ENT_NIVEL[nivelDe(r)], padreDe(r)]);
   const dentro = new Set([`${ent}|${id}`]);
   const out = [];
-  for (const e of ['areas', 'sistemas', 'equipos', 'fotos']) {
+  for (const e of ['areas', 'sistemas', 'equipos', 'fotos', 'notas']) {
     for (const r of T[e]) {
       const [pe, pid] = padreDeRec(e, r);
       if (dentro.has(`${pe}|${pid}`)) { dentro.add(`${e}|${r.id}`); out.push([e, r]); }
@@ -1916,7 +2008,7 @@ async function eliminarConContenido(ent, id) {
   const desc = (await descendientes(ent, id)).filter(([, r]) => vivo(r));
   const n = (e) => desc.filter(([x]) => x === e).length;
   const nombre = ent === 'equipos' ? raiz.tag : raiz.nombre;
-  const detalle = [['areas', 'área(s)'], ['sistemas', 'sistema(s)'], ['equipos', 'equipo(s)'], ['fotos', 'foto(s)/video(s)']]
+  const detalle = [['areas', 'área(s)'], ['sistemas', 'sistema(s)'], ['equipos', 'equipo(s)'], ['fotos', 'foto(s)/video(s)'], ['notas', 'nota(s)']]
     .filter(([e]) => n(e)).map(([e, t]) => `• ${n(e)} ${t}`).join('\n');
   const tipo = { sitios: 'el levantamiento', areas: 'el área', sistemas: 'el sistema', equipos: 'el equipo' }[ent];
   if (!confirm(`¿Eliminar ${tipo} "${nombre}"${detalle ? ' y todo lo que contiene?\n\n' + detalle : '?'}\n\nSe ocultará para todos. El administrador lo puede restaurar desde la Papelera.`)) return;
@@ -2070,13 +2162,14 @@ async function vistaPapelera() {
   if (!esAdmin()) { location.hash = '#/'; return; }
   cabecera('Papelera', 'Restaurar lo eliminado', '#/ajustes');
   const T = {};
-  for (const e of ['sitios', 'areas', 'sistemas', 'equipos', 'fotos']) T[e] = Object.fromEntries((await DB.all(e)).map((r) => [r.id, r]));
+  for (const e of ['sitios', 'areas', 'sistemas', 'equipos', 'fotos', 'notas']) T[e] = Object.fromEntries((await DB.all(e)).map((r) => [r.id, r]));
   const padreRec = (e, r) => (e === 'areas' ? ['sitios', r.sitioId] : e === 'sistemas' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreSistema(r))
-    : e === 'equipos' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(r)) : e === 'fotos' ? [ENT_NIVEL[nivelDe(r)], padreDe(r)] : null);
+    : e === 'equipos' ? ((p) => [ENT_NIVEL[p[0]], p[1]])(padreEquipo(r)) : e === 'fotos' ? [ENT_NIVEL[nivelDe(r)], padreDe(r)]
+      : e === 'notas' ? [ENT_NIVEL[r.nivel], r.padreId] : null);
   // hijos de cada registro y sitio al que pertenece
   const hijosDe = {};
   const sitioDe = (e, r, prof = 0) => { if (e === 'sitios') return r.id; const p = padreRec(e, r); const pr = p && T[p[0]][p[1]]; return pr && prof < 6 ? sitioDe(p[0], pr, prof + 1) : null; };
-  for (const e of ['areas', 'sistemas', 'equipos', 'fotos']) for (const r of Object.values(T[e])) {
+  for (const e of ['areas', 'sistemas', 'equipos', 'fotos', 'notas']) for (const r of Object.values(T[e])) {
     const p = padreRec(e, r); if (!p) continue;
     (hijosDe[p[0] + '|' + p[1]] = hijosDe[p[0] + '|' + p[1]] || []).push([e, r]);
   }
@@ -2085,7 +2178,7 @@ async function vistaPapelera() {
     return (memo[k] = !!r.eliminado || (hijosDe[k] || []).some(([e2, r2]) => relevante(e2, r2))); };
   const grupos = Object.values(T.sitios).filter((s) => relevante('sitios', s))
     .sort((a, b) => Number(!!b.eliminado) - Number(!!a.eliminado) || String(a.nombre).localeCompare(String(b.nombre)));
-  const contar = (e0, r0) => { const c = { areas: 0, sistemas: 0, equipos: 0, fotos: 0 };
+  const contar = (e0, r0) => { const c = { areas: 0, sistemas: 0, equipos: 0, fotos: 0, notas: 0 };
     const rec = (e, r) => (hijosDe[e + '|' + r.id] || []).forEach(([e2, r2]) => { if (r2.eliminado) c[e2]++; rec(e2, r2); }); rec(e0, r0); return c; };
   const ICO = { areas: icono('area'), sistemas: icono('sistema') };
   const nombreDeRec = (e, r) => (e === 'equipos' ? `${r.tag} · ${infoTipo(r.tipo).nombre}` : e === 'fotos' ? `${esVideo(r) ? '🎥 Video' : '📷 Foto'} · ${r.etiqueta}` : r.nombre);
@@ -2093,7 +2186,8 @@ async function vistaPapelera() {
   const nodo = (e, r) => {
     if (!relevante(e, r)) return '';
     const k = e + '|' + r.id;
-    const kids = (hijosDe[k] || []).filter(([e2]) => e2 !== 'fotos');
+    const kids = (hijosDe[k] || []).filter(([e2]) => e2 !== 'fotos' && e2 !== 'notas');
+    const notasDel = (hijosDe[k] || []).filter(([e2, r2]) => e2 === 'notas' && r2.eliminado);
     const fotosDel = (hijosDe[k] || []).filter(([e2, r2]) => e2 === 'fotos' && r2.eliminado);
     const ico = e === 'equipos' ? chipTipo(r.tipo) : ICO[e] || '';
     const cab = `<div class="pap-fila ${r.eliminado ? 'del' : 'activo'}">${ico}<div class="pap-tx"><b>${esc(nombreDeRec(e, r))}</b>
@@ -2103,12 +2197,14 @@ async function vistaPapelera() {
         <button class="btn chico" data-rest-fotos="${k}">↩ Restaurar ${fotosDel.length > 1 ? 'todas' : ''}</button></summary>
         ${fotosDel.map(([, f]) => `<div class="pap-fila del">${esc(nombreDeRec('fotos', f))}<small>${esc(fecha(fechaDeMedio(f)))} · ${quien(f)}</small>
           <button class="btn chico" data-rest="fotos|${f.id}">↩</button></div>`).join('')}</details>` : '';
-    return `<div class="pap-nodo">${cab}<div class="pap-hijos">${fotos}${kids.map(([e2, r2]) => nodo(e2, r2)).join('')}</div></div>`;
+    const notas = notasDel.map(([, x]) => `<div class="pap-fila del">📝 <div class="pap-tx"><b>${esc(String(x.texto).slice(0, 80))}</b>
+        <small>nota de ${esc(x.creadoPor || '—')} (${esc(fecha(x.creadoEn))}) · ${quien(x)}</small></div><button class="btn chico" data-rest="notas|${x.id}">↩</button></div>`).join('');
+    return `<div class="pap-nodo">${cab}<div class="pap-hijos">${fotos}${notas}${kids.map(([e2, r2]) => nodo(e2, r2)).join('')}</div></div>`;
   };
   $('#app').innerHTML = `<p class="nota">Nada de lo que se elimina se pierde. Está ordenado por levantamiento: puedes restaurarlo todo, o abrirlo y restaurar solo un área, sistema, equipo o foto. Al restaurar algo, también vuelve lo que lo contiene y lo que se eliminó junto con él.</p>
     ${grupos.length ? grupos.map((s) => {
       const c = contar('sitios', s);
-      const resumen = [['areas', 'área(s)'], ['sistemas', 'sistema(s)'], ['equipos', 'equipo(s)'], ['fotos', 'foto(s)']].filter(([e]) => c[e]).map(([e, t]) => `${c[e]} ${t}`).join(' · ');
+      const resumen = [['areas', 'área(s)'], ['sistemas', 'sistema(s)'], ['equipos', 'equipo(s)'], ['fotos', 'foto(s)'], ['notas', 'nota(s)']].filter(([e]) => c[e]).map(([e, t]) => `${c[e]} ${t}`).join(' · ');
       return `<details class="panel pap-grupo">
         <summary><div class="pap-cab">${icono('sitio')}<div class="pap-tx"><b>${esc(s.nombre)}</b><small>${esc(s.cliente)}</small>
           <small>${s.eliminado ? '<span class="rol r-pend">Levantamiento eliminado</span> ' + quien(s) : '<span class="rol r-lect">Activo</span>'}${resumen ? ' · ' + resumen : ''}</small></div></div>
@@ -2125,7 +2221,7 @@ async function vistaPapelera() {
     const ts = r.actualizadoEn;
     let n = 0;
     const lista = conTodo ? (await descendientes(ent, id)).filter(([, x]) => x.eliminado)
-      : ent === 'fotos' ? [] : (await descendientes(ent, id)).filter(([, x]) => x.eliminado && x.actualizadoEn === ts);
+      : (ent === 'fotos' || ent === 'notas') ? [] : (await descendientes(ent, id)).filter(([, x]) => x.eliminado && x.actualizadoEn === ts);
     for (const [e, x] of lista) { x.eliminado = false; await guardar(e, x); n++; }
     // también los contenedores, para que se vea
     let e = ent;

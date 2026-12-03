@@ -21,11 +21,13 @@ async function datosInforme(sitioId, areaId) {
   const med = (nivel, id) => F.filter((f) => nivelDe(f) === nivel && padreDe(f) === id)
     .sort((a, b) => String(a.creadoEn).localeCompare(String(b.creadoEn)));
   const arbol = await arbolSitio(sitioId);
-  const conEq = (l) => l.map((e) => ({ ...e, medios: med('equipo', e.id) }));
-  const conSis = (l) => l.map((s) => ({ ...s, medios: med('sistema', s.id), equipos: conEq(s.equipos) }));
+  const N = (await DB.all('notas')).filter(vivo);
+  const nt = (nivel, id) => N.filter((n) => n.nivel === nivel && n.padreId === id).sort((a, b) => String(a.creadoEn).localeCompare(String(b.creadoEn)));
+  const conEq = (l) => l.map((e) => ({ ...e, medios: med('equipo', e.id), notasL: nt('equipo', e.id) }));
+  const conSis = (l) => l.map((s) => ({ ...s, medios: med('sistema', s.id), notasL: nt('sistema', s.id), equipos: conEq(s.equipos) }));
   const A = arbol.areas.filter((a) => !areaId || a.id === areaId)
-    .map((a) => ({ ...a, medios: med('area', a.id), sistemas: conSis(a.sistemas), equipos: conEq(a.equipos) }));
-  const d = { sitio, areaId, medios: areaId ? [] : med('sitio', sitioId), areas: A,
+    .map((a) => ({ ...a, medios: med('area', a.id), notasL: nt('area', a.id), sistemas: conSis(a.sistemas), equipos: conEq(a.equipos) }));
+  const d = { sitio, areaId, medios: areaId ? [] : med('sitio', sitioId), notasL: areaId ? [] : nt('sitio', sitioId), areas: A,
     sistemas: areaId ? [] : conSis(arbol.sistemas), equipos: areaId ? [] : conEq(arbol.equipos) };
   // Lista plana de equipos con su ubicación (para la tabla resumen)
   d.lista = [];
@@ -123,6 +125,16 @@ async function generarPDF(d, opc, prog) {
       y += h;
     });
     y += 2;
+  }
+  function notas(lista, titulo) {
+    if (!lista || !lista.length) return;
+    subgrupo(titulo);
+    for (const n of lista) {
+      ensure(LH(9) * 2 + 4);
+      set(8, 'bold', C.azul); doc.text(tx(`[${n.categoria || 'General'}]`), M, y, { baseline: 'top' }); y += LH(8) + 0.5;
+      texto(n.texto, 9);
+      set(7.5, 'italic', C.suave); ensure(LH(7.5)); doc.text(tx(`${n.creadoPor || ''} · ${fechaHora(n.creadoEn)}`), M, y - 1, { baseline: 'top' }); y += LH(7.5) + 2;
+    }
   }
   function subgrupo(t) {
     ensure(9);
@@ -259,6 +271,7 @@ async function generarPDF(d, opc, prog) {
   });
   y += 23;
   if (s.notas) { subgrupo('Notas del sitio'); texto(s.notas, 9); }
+  notas(d.notasL, 'Notas de la visita');
 
   // Resumen de equipos
   const filasEq = [];
@@ -301,6 +314,7 @@ async function generarPDF(d, opc, prog) {
     const otros = otrosDatos(e.tipo, de);
     if (otros.length && opc.otros) { subgrupo('Otros datos registrados'); kv(otros.map(([k, v]) => [etiquetaCampo(k), v])); }
     if (String(e.observaciones || '').trim()) { subgrupo('Observaciones'); texto(e.observaciones, 9); }
+    notas(e.notasL, 'Notas del equipo');
     if (e.medios.length) { subgrupo(`Fotos y videos (${e.medios.length})`); await galeria(e.medios); }
     y += 3;
   }
@@ -313,6 +327,7 @@ async function generarPDF(d, opc, prog) {
     const dsi = si.datos || {};
     const filasSi = plantilla('_sistema').map((p) => [p.etiqueta, String(dsi[p.campo] ?? '').trim() ? `${dsi[p.campo]} ${p.unidad || ''}`.trim() : '']);
     if (filasSi.some(([, v]) => v)) kv(filasSi);
+    notas(si.notasL, 'Notas del sistema');
     if (si.medios.length) { subgrupo('Fotos y videos del sistema'); await galeria(si.medios); }
     for (const e of si.equipos) await pintarEquipo(e);
   }
@@ -327,6 +342,7 @@ async function generarPDF(d, opc, prog) {
   for (const a of d.areas) {
     tituloSeccion('Área: ' + a.nombre);
     texto(a.notas, 9);
+    notas(a.notasL, 'Notas del área');
     if (a.medios.length) { subgrupo('Fotos y videos del área'); await galeria(a.medios); }
     if (!a.sistemas.length && !a.equipos.length) texto('Sin sistemas ni equipos registrados en esta área.', 8.5, 'italic', C.suave);
     for (const si of a.sistemas) await pintarSistema(si);

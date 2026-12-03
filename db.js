@@ -1,12 +1,12 @@
 // Base de datos local (IndexedDB): todo se guarda en el teléfono y funciona sin señal.
 const DB = (() => {
-  const STORES = ['sitios', 'areas', 'sistemas', 'equipos', 'fotos', 'blobs', 'meta'];
+  const STORES = ['sitios', 'areas', 'sistemas', 'equipos', 'fotos', 'notas', 'blobs', 'meta'];
   let abierta;
 
   function abrir() {
     if (!abierta) {
       abierta = new Promise((res, rej) => {
-        const r = indexedDB.open('levantamientos', 1);
+        const r = indexedDB.open('levantamientos', 2) // v2: agrega 'notas' (no borra nada);
         r.onupgradeneeded = () => {
           STORES.forEach((s) => {
             if (!r.result.objectStoreNames.contains(s)) {
