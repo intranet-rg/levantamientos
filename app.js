@@ -225,6 +225,26 @@ function deBase64(b64) {
   return out;
 }
 
+// Quita de este equipo lo que pertenece a levantamientos que el usuario no puede ver (no toca cambios sin subir)
+async function purgarNoVisibles(vis) {
+  const L = {};
+  for (const e of ENTIDADES) L[e] = await DB.all(e);
+  const M = mapas(L.areas, L.sistemas);
+  const E = Object.fromEntries(L.equipos.map((e) => [e.id, e]));
+  const porNivel = (n, p) => (n === 'sitio' ? p : n === 'area' ? M.A[p]?.sitioId : n === 'sistema' ? M.sitioSis(M.Si[p]) : (E[p] ? M.sitioEq(E[p]) : undefined));
+  const sitioDe = { sitios: (r) => r.id, areas: (r) => r.sitioId, sistemas: (r) => M.sitioSis(r), equipos: (r) => M.sitioEq(r),
+    fotos: (f) => porNivel(nivelDe(f), padreDe(f)), notas: (x) => porNivel(x.nivel, x.padreId) };
+  let n = 0;
+  for (const ent of ENTIDADES) {
+    for (const r of L[ent]) {
+      if (r._dirty || r._pending) continue;
+      const sid = sitioDe[ent](r);
+      if (sid && !vis.has(sid)) { await DB.del(ent, r.id); if (ent === 'fotos') await DB.del('blobs', r.id); n++; }
+    }
+  }
+  return n;
+}
+
 async function sincronizar({ silencioso = false, completa = false } = {}) {
   if (S.sincronizando || !S.usuario) return;
   if (S.sesionVencida && silencioso) return;
@@ -272,6 +292,14 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
     if (res.yo) { Object.assign(S.usuario, res.yo); await DB.setMeta('usuario', S.usuario); }
     if (res.usuarios) { S.usuarios = res.usuarios; await DB.setMeta('usuarios', S.usuarios); }
     if (res.config) { S.cfg = res.config; await DB.setMeta('cfg', S.cfg); }
+    // Visibilidad: se borran de este equipo los levantamientos que el usuario ya no puede ver
+    if ('visibles' in res) {
+      const prev = await DB.meta('visibles', undefined);
+      await DB.setMeta('visibles', res.visibles);
+      if (res.visibles) await purgarNoVisibles(new Set(res.visibles));
+      const ganoAcceso = res.visibles === null ? prev !== null && prev !== undefined : Array.isArray(prev) && res.visibles.some((id) => !prev.includes(id));
+      if (ganoAcceso && !completa) S.pedirCompleta = true;
+    }
     S.solicitudesPend = res.solicitudesPend || 0;
     S.plantillas = res.plantillas || S.plantillas;
     await DB.setMeta('plantillas', S.plantillas);
@@ -306,6 +334,7 @@ async function sincronizar({ silencioso = false, completa = false } = {}) {
       if (fallidas) msg += ` · ${fallidas} archivo(s) pendientes (${ultimoError})`;
       toast(msg, sinPermiso || fallidas ? 6000 : 2500);
     }
+    if (S.pedirCompleta) { S.pedirCompleta = false; setTimeout(() => sincronizar({ silencioso: true, completa: true }), 300); }
     const ruta = location.hash.split('/')[1] || '';
     if (!['equipo', 'form', 'nuevo', 'foto', 'reporte', 'admin'].includes(ruta)) render();
     return true;
@@ -2041,6 +2070,12 @@ async function vistaAdmin() {
       <p class="nota"><b>Administrador:</b> ve y edita todo, gestiona usuarios. <b>Técnico:</b> crea sus levantamientos y los edita; ve los de otros en solo lectura. <b>Solo lectura:</b> ve todo, no crea; puede editar solo donde lo agreguen como colaborador.<br>Solo entran los correos de esta lista con "Puede entrar". Cualquier otro correo, aunque sea @${esc(CONFIG.DOMINIO)}, no puede ingresar.</p>
     </div>
     <div class="panel">
+      <h3 class="sub">👁 Quién puede ver los levantamientos</h3>
+      <label class="check"><input type="radio" name="vis" value="propios" ${S.cfg.visibilidad !== 'todos' ? 'checked' : ''}> Cada usuario ve solo sus levantamientos y aquellos donde es colaborador</label>
+      <label class="check"><input type="radio" name="vis" value="todos" ${S.cfg.visibilidad === 'todos' ? 'checked' : ''}> Todos los usuarios ven todos los levantamientos (los ajenos en solo lectura)</label>
+      <p class="nota">Los administradores siempre ven todo. Con la primera opción puedes dejar que alguien vea todos marcando <b>“Ve todos los levantamientos”</b> en su ficha, más abajo.</p>
+    </div>
+    <div class="panel">
       <h3 class="sub">⏱ Plazo de edición por defecto</h3>
       <p class="nota">Tiempo que tiene un técnico para modificar su levantamiento desde que lo crea. Después queda cerrado y necesita tu permiso.</p>
       <div class="fila-add">
@@ -2053,6 +2088,15 @@ async function vistaAdmin() {
     <div id="listaSol"></div>
     <div id="listaUsr"><p class="vacio">Cargando…</p></div>`;
   $$('[data-h]').forEach((b) => { b.onclick = () => { $('#cfgHoras').value = b.dataset.h; }; });
+  $$('input[name="vis"]').forEach((rb) => {
+    rb.onchange = async () => {
+      const v = rb.value;
+      const txt = v === 'todos' ? 'Todos los usuarios podrán ver todos los levantamientos (en solo lectura los ajenos).' : 'Cada usuario verá solo sus levantamientos y donde sea colaborador. Los demás se quitarán de su teléfono al sincronizar.';
+      if (!confirm(txt + '\n\n¿Aplicar?')) { $$('input[name="vis"]').forEach((x) => { x.checked = x.value === (S.cfg.visibilidad || 'propios'); }); return; }
+      try { const r = await api('configurar', { visibilidad: v }); S.cfg = r.config; await DB.setMeta('cfg', S.cfg); toast('Visibilidad actualizada ✓'); pintar(await api('usuarios')); }
+      catch (e) { toast(e.message, 5000); }
+    };
+  });
   $('#cfgGuardar').onclick = async () => {
     const h = Math.round(Number($('#cfgHoras').value));
     if (!(h >= 1 && h <= 2160)) return toast('Escribe un plazo entre 1 y 2160 horas (90 días)');
@@ -2097,6 +2141,8 @@ async function vistaAdmin() {
             ${u.activo === 'PENDIENTE' ? '<option value="PENDIENTE" selected>⏳ Pendiente</option>' : ''}
           </select></div>
         </div>
+        <label class="check"><input type="checkbox" data-vertodo ${u.verTodo ? 'checked' : ''} ${u.rol === 'admin' ? 'disabled' : ''}>
+          Ve todos los levantamientos ${u.rol === 'admin' ? '<span class="nota-mini">(administrador: siempre)</span>' : S.cfg.visibilidad === 'todos' ? '<span class="nota-mini">(ahora todos ven todo)</span>' : ''}</label>
         <div class="fila-add">
           <button class="btn" data-editar="${esc(u.email)}">✏️ Editar nombre / correo</button>
           ${sa || u.email === S.usuario.email ? '' : `<button class="btn peligro" data-borrar="${esc(u.email)}">🗑 Eliminar</button>`}
@@ -2108,6 +2154,13 @@ async function vistaAdmin() {
           <div class="fila-add"><button class="btn primario" data-guardar>Guardar</button><button class="btn" data-cancelar>Cancelar</button></div>
         </div></div>`;
     }).join('');
+    $$('[data-vertodo]').forEach((cb) => {
+      cb.onchange = async () => {
+        const row = cb.closest('.usr');
+        try { pintar(await api('guardarUsuario', { usuario: { email: row.dataset.email, verTodo: cb.checked } })); toast(cb.checked ? 'Ahora ve todos los levantamientos ✓' : 'Ahora ve solo los suyos ✓'); }
+        catch (e) { toast(e.message, 4000); cb.checked = !cb.checked; }
+      };
+    });
     $$('[data-editar]').forEach((b) => {
       const row = b.closest('.usr');
       const caja = $('.editar-usr', row);
